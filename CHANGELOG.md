@@ -6,7 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.1.3.0] - 2026-12-05
+
 ### Added
+
+- **ZONOS3-Mini native text-to-speech** - `Zonos3TtsRuntime` drives the ZONOS3
+  backbone and the ZAC codec in-process and writes a 44.1 kHz WAV, with no
+  sidecar runtime. `ZacCodecDecoder` implements the ConvNeXt upsampler, the
+  per-codebook residual bias and the 44.1 kHz inverse STFT; the text path uses
+  the exact SuperBPE tokenizer. The runtime loads the official F32 `mmproj`
+  layout, including multi-row voices, and prefers an F32 projector over a
+  quantized one. `TtsProjector` and `ITtsRuntime` give hosts one
+  architecture-aware way to find the speech projector and list its voices, and
+  Studio now shows the resolved runtime, sample rate and projector before
+  synthesizing. The ZONOS3 backbone adds the hybrid DeltaNet/MoE loader, a Full
+  AttnRes forward, per-head Q scaling and softmax-weight routing. Verified end
+  to end: greedy "Hello world." and a Thaddeus sample transcribe exactly, and
+  decoding the Imogen reference codes matches the reference transcript.
+  `ZacCodecDecoderTests` and `SuperBpePreTokeniserTests` cover the codec and
+  tokenizer.
 
 - **Medusa head calibration** - `MedusaGeneratorBuilder` can self-calibrate its
   draft heads on the model's own greedy continuation before decoding. Set
@@ -155,6 +173,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   so a host UI can show movement and cancel cleanly.
 
 ### Fixed
+
+- **ZONOS3/ZAC correctness** - the ZAC ConvNeXt depthwise weight is indexed
+  `c*K+k`, the `attn_q_norm` tensor is resolved after the loader's remap, and
+  the attention Q scale, K-cache and qtensor paths are corrected for the hybrid
+  backbone.
 
 - **Speculative decoding silently forced greedy output** - `SpeculativeGenerator`
   sampled its draft from the same logits as the trunk and accepted it only when
@@ -985,7 +1008,8 @@ Initial release of SharpMind.
 - **Documentation and getting-started guides** — quick-start, compatibility matrix, and deep dives.
 - **JigSaw kernel dispatch** — pluggable hardware-specific kernel variants selected at runtime without `if`/`switch` ladders.
 
-[Unreleased]: https://github.com/Integral2u/SharpMind/compare/v1.1.2.0...HEAD
+[Unreleased]: https://github.com/Integral2u/SharpMind/compare/v1.1.3.0...HEAD
+[1.1.3.0]: https://github.com/Integral2u/SharpMind/compare/v1.1.2.0...v1.1.3.0
 [1.0.9.0]: https://github.com/Integral2u/SharpMind/releases/tag/v1.0.9.0
 [1.0.5.0]: https://github.com/Integral2u/SharpMind/releases/tag/v1.0.5.0
 [1.0.4.0]: https://github.com/Integral2u/SharpMind/releases/tag/v1.0.4.0
