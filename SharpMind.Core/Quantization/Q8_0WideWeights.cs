@@ -9,8 +9,8 @@ namespace SharpMind.Core.Quantization;
 /// <summary>
 /// Q8_0 weights repacked for an integer matmul whose tile is eight output rows wide.
 ///
-/// Every 32-column block of eight consecutive rows is stored as 288 bytes: the eight row scales
-/// as float32, then the block's eight quartets (four columns each) with the eight rows' four
+/// Every 32-column block of eight consecutive rows is stored as 272 bytes: the eight row scales
+/// as Half, then the block's eight quartets (four columns each) with the eight rows' four
 /// bytes side by side. One 256-bit load therefore holds four columns of eight rows. Broadcasting
 /// the activation quartet to all eight lanes, abs/sign + maddubs + madd yields the eight rows'
 /// dot products over those four columns: one sign pair per 32 products, where a sign transfer
@@ -24,12 +24,13 @@ namespace SharpMind.Core.Quantization;
 /// Technique from pulsarforge (MIT, github.com/siris9476/pulsarforge: repack_q80_group8_wide,
 /// vecdot_q80_wide_group).
 /// </summary>
-public sealed unsafe class Q8_0WideWeights
+public sealed unsafe class Q8_0WideWeights : IDisposable
 {
     public const int RowsPerGroup = 8;
     private const int QBlock = 32;
     private const int RawBlockBytes = 34;
-    private const int BlockBytes = RowsPerGroup * sizeof(float) + QBlock * RowsPerGroup;
+    private const int ScaleBytes = RowsPerGroup * sizeof(ushort);
+    private const int BlockBytes = ScaleBytes + QBlock * RowsPerGroup;
     private const long MinParallelWork = 65_536;
 
     // Vocabulary-sized heads have enough pair groups that the two-group kernel's
@@ -64,9 +65,11 @@ public sealed unsafe class Q8_0WideWeights
     private readonly byte* _p;
     private readonly int _blocks;
     private readonly int _groups;
+    private readonly long _repackBytes;
+    private int _disposed;
 
-    /// <summary>The raw Q8_0 tensor this was built from; also serves rows past the last full group.</summary>
-    public byte[] Source { get; }
+    /// <summary>The raw Q8_0 tensor, retained only when rows past the last group need it.</summary>
+    public byte[]? Source { get; }
     public int InFeatures { get; }
     public int OutFeatures { get; }
 
@@ -75,12 +78,23 @@ public sealed unsafe class Q8_0WideWeights
         inFeatures >= QBlock && inFeatures % QBlock == 0 && outFeatures >= RowsPerGroup;
 
     /// <summary>Repacks <paramref name="raw"/> ([outFeatures, inFeatures] Q8_0), or returns null where unsupported.</summary>
-    public static Q8_0WideWeights? TryCreate(byte[]? raw, int inFeatures, int outFeatures)
+    public static Q8_0WideWeights? TryCreate(byte[]? raw, int inFeatures, int outFeatures,
+        bool keepSource = true)
     {
         if (raw is null || !IsSupported(inFeatures, outFeatures)) return null;
         if ((long)outFeatures * (inFeatures / QBlock) * RawBlockBytes != raw.Length) return null;
-        if ((long)(outFeatures / RowsPerGroup) * (inFeatures / QBlock) * BlockBytes > Array.MaxLength) return null;
-        return new Q8_0WideWeights(raw, inFeatures, outFeatures);
+        long bytes = (long)(outFeatures / RowsPerGroup) * (inFeatures / QBlock) * BlockBytes;
+        if (bytes > Array.MaxLength || !WideRepackBudget.TryReserve(bytes)) return null;
+
+        try
+        {
+            return new Q8_0WideWeights(raw, inFeatures, outFeatures, keepSource, bytes);
+        }
+        catch
+        {
+            WideRepackBudget.Release(bytes);
+            throw;
+        }
     }
 
     /// <summary>
@@ -109,7 +123,10 @@ public sealed unsafe class Q8_0WideWeights
             {
                 slot = _slot;
                 if (slot is null || !ReferenceEquals(slot.Source, raw))
+                {
+                    slot?.Wide?.Dispose();
                     _slot = slot = new Slot(raw, TryCreate(raw, inFeatures, outFeatures));
+                }
                 return slot.Wide;
             }
         }
@@ -122,7 +139,12 @@ public sealed unsafe class Q8_0WideWeights
         /// </summary>
         public void Clear()
         {
-            lock (_lock) _slot = null;
+            lock (_lock)
+            {
+                var slot = _slot;
+                _slot = null;
+                slot?.Wide?.Dispose();
+            }
         }
 
         internal bool HasSlot
@@ -131,11 +153,13 @@ public sealed unsafe class Q8_0WideWeights
         }
     }
 
-    private Q8_0WideWeights(byte[] raw, int inFeatures, int outFeatures)
+    private Q8_0WideWeights(byte[] raw, int inFeatures, int outFeatures,
+        bool keepSource, long repackBytes)
     {
-        Source = raw;
+        Source = keepSource ? raw : null;
         InFeatures = inFeatures;
         OutFeatures = outFeatures;
+        _repackBytes = repackBytes;
         _blocks = inFeatures / QBlock;
         _groups = outFeatures / RowsPerGroup;
         _data = GC.AllocateUninitializedArray<byte>(_groups * _blocks * BlockBytes, pinned: true);
@@ -154,9 +178,9 @@ public sealed unsafe class Q8_0WideWeights
                     for (int i = 0; i < RowsPerGroup; i++)
                     {
                         byte* blk = (byte*)src + ((long)(g * RowsPerGroup + i) * blocks + b) * RawBlockBytes;
-                        ((float*)d)[i] = (float)BitConverter.UInt16BitsToHalf(Unsafe.ReadUnaligned<ushort>(blk));
+                        ((ushort*)d)[i] = Unsafe.ReadUnaligned<ushort>(blk);
                         for (int t = 0; t < RowsPerGroup; t++)
-                            Unsafe.CopyBlockUnaligned(d + 32 + t * 32 + i * 4, blk + 2 + t * 4, 4);
+                            Unsafe.CopyBlockUnaligned(d + ScaleBytes + t * 32 + i * 4, blk + 2 + t * 4, 4);
                     }
                 }
             });
@@ -228,7 +252,10 @@ public sealed unsafe class Q8_0WideWeights
         int tailStart = _groups * RowsPerGroup;
         if (tailStart < n)
         {
-            fixed (byte* pRaw = Source)
+            byte[] source = Source
+                ?? throw new InvalidOperationException(
+                    "Q8_0 wide weights were created without their raw source but still have tail rows.");
+            fixed (byte* pRaw = source)
             {
                 for (int row = tailStart; row < n; row++)
                     for (int p = 0; p < m; p++)
@@ -267,6 +294,10 @@ public sealed unsafe class Q8_0WideWeights
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<float> LoadScales(byte* p)
+        => QuantizationKernels.WidenHalf8((ushort*)p);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void GroupDot(byte* w, int blocks, sbyte* q, float* d, float* out8)
     {
         var acc = Vector256<float>.Zero;
@@ -274,7 +305,7 @@ public sealed unsafe class Q8_0WideWeights
         for (int b = 0; b < blocks; b++, w += BlockBytes, q += QBlock)
         {
             var dot = Vector256<int>.Zero;
-            sbyte* wq = (sbyte*)w + 32;
+            sbyte* wq = (sbyte*)w + ScaleBytes;
             for (int t = 0; t < QBlock; t += 4)
             {
                 var vw = Avx.LoadVector256(wq + t * 8);
@@ -282,7 +313,7 @@ public sealed unsafe class Q8_0WideWeights
                 var pairsum = Avx2.MultiplyAddAdjacent(Avx2.Abs(vw), Avx2.Sign(vx, vw));
                 dot = Avx2.Add(dot, Avx2.MultiplyAddAdjacent(pairsum, ones));
             }
-            var scale = Avx.Multiply(Avx.LoadVector256((float*)w), Vector256.Create(d[b]));
+            var scale = Avx.Multiply(LoadScales(w), Vector256.Create(d[b]));
             acc = Fma.MultiplyAdd(scale, Avx.ConvertToVector256Single(dot), acc);
         }
         Avx.Store(out8, acc);
@@ -306,8 +337,8 @@ public sealed unsafe class Q8_0WideWeights
         {
             var dot0 = Vector256<int>.Zero;
             var dot1 = Vector256<int>.Zero;
-            sbyte* wq0 = (sbyte*)w0 + 32;
-            sbyte* wq1 = (sbyte*)w1 + 32;
+            sbyte* wq0 = (sbyte*)w0 + ScaleBytes;
+            sbyte* wq1 = (sbyte*)w1 + ScaleBytes;
             for (int t = 0; t < QBlock; t += 4)
             {
                 var vx = Vector256.Create(Unsafe.ReadUnaligned<int>(q + t)).AsSByte();
@@ -320,8 +351,8 @@ public sealed unsafe class Q8_0WideWeights
             }
 
             var vd = Vector256.Create(d[b]);
-            var scale0 = Avx.Multiply(Avx.LoadVector256((float*)w0), vd);
-            var scale1 = Avx.Multiply(Avx.LoadVector256((float*)w1), vd);
+            var scale0 = Avx.Multiply(LoadScales(w0), vd);
+            var scale1 = Avx.Multiply(LoadScales(w1), vd);
             acc0 = Fma.MultiplyAdd(scale0, Avx.ConvertToVector256Single(dot0), acc0);
             acc1 = Fma.MultiplyAdd(scale1, Avx.ConvertToVector256Single(dot1), acc1);
         }
@@ -365,5 +396,11 @@ public sealed unsafe class Q8_0WideWeights
             Sse2.PackSignedSaturate(ia.GetLower(), ia.GetUpper()),
             Sse2.PackSignedSaturate(ib.GetLower(), ib.GetUpper()));
         Sse2.Store(q, bytes);
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        WideRepackBudget.Release(_repackBytes);
     }
 }

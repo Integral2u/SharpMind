@@ -4,6 +4,190 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [1.1.3.0] - 2026-12-05
+
+### Added
+
+- **ZONOS3-Mini native text-to-speech** - `Zonos3TtsRuntime` drives the ZONOS3
+  backbone and the ZAC codec in-process and writes a 44.1 kHz WAV, with no
+  sidecar runtime. `ZacCodecDecoder` implements the ConvNeXt upsampler, the
+  per-codebook residual bias and the 44.1 kHz inverse STFT; the text path uses
+  the exact SuperBPE tokenizer. The runtime loads the official F32 `mmproj`
+  layout, including multi-row voices, and prefers an F32 projector over a
+  quantized one. `TtsProjector` and `ITtsRuntime` give hosts one
+  architecture-aware way to find the speech projector and list its voices, and
+  Studio now shows the resolved runtime, sample rate and projector before
+  synthesizing. The ZONOS3 backbone adds the hybrid DeltaNet/MoE loader, a Full
+  AttnRes forward, per-head Q scaling and softmax-weight routing. Verified end
+  to end: greedy "Hello world." and a Thaddeus sample transcribe exactly, and
+  decoding the Imogen reference codes matches the reference transcript.
+  `ZacCodecDecoderTests` and `SuperBpePreTokeniserTests` cover the codec and
+  tokenizer.
+
+- **Medusa head calibration** - `MedusaGeneratorBuilder` can self-calibrate its
+  draft heads on the model's own greedy continuation before decoding. Set
+  `CalibrationSamples`, `CalibrationSteps`, `CalibrationLearningRate`, and
+  optionally `CalibrationPrompt`; `LastCalibration` / `MedusaGenerator.Calibration`
+  report the final loss. Calibration now collects pre-norm hidden states and
+  applies the final norm once, matching the state the heads see while drafting,
+  and trains head i against offset i+2 because the LM head already supplies
+  token0. `MedusaGenerator.Stats` reports rounds, draft acceptance, bonus tokens,
+  trunk forwards, and forwards per token. Output remains identical to plain
+  greedy decoding; only throughput changes.
+
+- **Medusa head persistence** - set `MedusaGeneratorBuilder.MedusaHeadsPath` to
+  load calibrated heads from a sidecar file, or to calibrate once and save the
+  result there. The format is a small binary container with a JSON header, so a
+  session no longer retrains heads on every `CreateGenerator` call. Dims and an
+  optional `CalibrationFingerprint` are checked on load; a stale file is
+  recalibrated when samples are configured and otherwise fails loudly.
+  `LastHeadLoad` reports `Loaded`, `Calibrated`, or `Skipped`.
+
+- **Q4_K wide integer matmul** - `Q4KWideWeights` repacks eight output rows per
+  group and dots packed 4-bit weights against int8 activations:
+  `scale * Σ(v*q) - bias * Σq` per 32-value sub-block. It reuses the Q8 wide
+  layout, so decode gets the same integer `vpmaddubsw`/`vpmaddwd` path without
+  requantizing the file; the scale/min metadata is stored as `Half` and grows the
+  tensor about 1.11x.
+  On `Qwen3.5-2B-Q4_K_M` decode moved 1.24 -> 1.69 tok/s and the isolated kernel
+  0.77 -> 2.73 GMAC/s. The LM head on that model is Q6_K and stays on the old
+  path. `GgufSmokeProbe q4kwidebench` measures the kernel against the Q4_K FMA
+  baseline.
+
+- **Q6_K wide integer matmul** - `Q6KWideWeights` widens the 6-bit values to
+  bytes in the same eight-row group layout and evaluates each 16-value sub-block
+  as `scale * (Σ(q6*q) - 32*Σq)` against int8 activations. This targets the
+  vocabulary head, which is Q6_K on many quantised files. On
+  `Qwen3.5-2B-Q4_K_M` the LM head fell from ~32% of decode to ~8%, and the model
+  moved from 1.69 to 4.23 tok/s, matching its all-Q8_0 file (4.32) at Q4_K's
+  smaller footprint. The isolated kernel measures 0.98 -> 4.04 GMAC/s; the
+  repack is about 1.37x the raw tensor. `GgufSmokeProbe q6kwidebench` measures it
+  against the Q6_K FMA baseline.
+
+- **Wide-byte matmul for the remaining block formats** - `WideByteWeights`
+  normalises Q4_0, Q4_1, Q5_0, Q5_1, Q5_K, Q2_K, Q3_K, IQ4_NL, IQ4_XS,
+  IQ2_XXS/IQ2_XS/IQ2_S, IQ3_XXS/IQ3_S and MXFP4 into eight-row groups with a
+  half scale/bias per sub-block and signed int8 values. `WideByteOps` is
+  assembled by JigSawDotNet once per mapping, so the hot loop has no ISA check,
+  format branch, or sub-block-size branch. On `Qwen3-0.6B`: Q4_0 0.70 -> 8.63,
+  Q4_1 0.93 -> 8.21, Q2_K 1.82 -> 8.47, Q5_K_M 2.66 -> 9.01, Q3_K_M 3.42 ->
+  7.2-9.3, IQ2_XXS 0.46 -> 4.35 and IQ3_XXS 0.39 -> 4.35 tok/s. The byte repack
+  costs about 1.5-2x for the 32-value formats (Q4_0/Q4_1/Q5_0/Q5_1/IQ4_NL) and
+  2.9-3.8x for Q2_K/Q3_K, less for the IQ formats. All wide kernels draw
+  from one process-wide budget (see the next entry), so a repack is refused only
+  when the aggregate would exceed it. Q4_K and Q6_K keep their dedicated kernels.
+
+- **Process-wide wide-repack budget and raw-free layers** - `WideRepackBudget`
+  now accounts for every live Q8_0, Q4_K, Q6_K and byte repack, making
+  `WideByteWeights.MaxRepackBytes` (4 GB default) a real aggregate limit instead
+  of a per-layer cap. A layer whose repack would exceed the remaining budget
+  keeps its old kernel, and disposing the layer, clearing a cache, or replacing
+  its raw tensor returns the bytes. When a repack covers every row (`N % 8 == 0`
+  with a block-aligned `K`), the layer drops its own raw reference and runs from
+  the repacked copy alone; tail rows keep the raw tensor. `LogitOps` and
+  `Transformer` release their wide caches on disposal. Pinned by
+  `WideRepackBudgetTests`.
+
+- **Opt-in raw eviction after a complete wide repack** - set
+  `TransformerWeights.ReleaseRawAfterRepack = true` before building the
+  transformer and a fully repacked attention, FFN, short-conv, DeltaNet or MoE
+  tensor drops the block's raw bytes as well, so the resident peak becomes the
+  repack instead of raw + repack (about 1.24 GB on `Qwen3.5-2B-Q4_K_M` and
+  4.5 GB on Gemma-4-E4B Q4_0). The eviction is irreversible: building a second
+  transformer from the same weights throws and the weights must be reloaded.
+  Streaming is unaffected because its raw buffers are pooled across unloads, and
+  the LM head/embedding stay raw because GPU and Medusa read them. Pinned by
+  `ReleaseRawAfterRepack_DropsBlockRawAndKeepsWorking` and the
+  `ReleaseRawSource` tests in `WideRepackBudgetTests`.
+
+- **Half-precision scale/bias in the wide repacks** - every repack now stores
+  its per-row scale (and bias, where used) as `Half` instead of `float32` and
+  widens eight at a time with `QuantizationKernels.WidenHalf8` in the assembled
+  kernel. Q4_K drops from ~1.33x to ~1.11x raw, Q6_K from ~1.52x to ~1.37x, and
+  Q8_0 from ~1.06x to parity with its raw tensor. The byte repack drops from 1.25
+  to 1.125 B/value for the 32-value formats and from 1.5 to 1.25 B/value for the
+  16-value K/IQ formats. Formats whose scale is the raw fp16 value (Q4_0/Q4_1/
+  Q5_0/Q5_1/IQ4_NL/MXFP4) are bit-exact; product-based K/IQ scales round at
+  ~1e-3 relative, which the random-block reference tests account for. The
+  process-wide budget and raw-eviction peaks shrink with the repack.
+
+- **Pair-group microkernel for the generic byte repack** - the 16- and 32-value
+  `WideByteKernels` now process two eight-row groups against one activation
+  block, sharing the activation decode and `d`/sum lookups. Measured with the new
+  `GgufSmokeProbe widebytebench` on the 2200U (`chunks=1`), Q2_K moved about
+  3.42 -> 3.82 GMAC/s (~12%) and Q4_0 about 3.76 -> 4.00 (~6%). The same pairing
+  was tried for the packed Q4_K/Q6_K kernels and reverted: the extra live
+  registers spilled and measured about 30-45% slower (Q6_K ~7.75 -> 5.20, Q4_K
+  ~8.25 -> 4.69 GMAC/s). `widebytebench ... nopair` keeps the A/B switch.
+
+- **Opt-in byte kernel for Q4_K** - `WideByteWeights.UseForQ4K = true` routes
+  Q4_K/Q4_K_S/Q4_K_M through the generic byte kernel; Q4_K was added to the
+  byte repack's format table (256-value blocks, 32-value sub-blocks, the same
+  `scale * dot - bias * sum` arithmetic). The byte copy is about 2.0x raw
+  versus the packed ~1.11x, so this is opt-in and the process-wide budget can
+  refuse it, falling back to the packed copy. `InferenceLinearLayer` and
+  `LogitOps` both honor the flag, and the two paths agree within the wide-kernel
+  reference tolerance. `GgufSmokeProbe bench ... q4kbyte` on the 2200U measured
+  `Qwen3.5-2B-Q4_K_M` at ~3.62 tok/s packed versus ~4.3-5.1 tok/s byte, while
+  `Qwen3-0.6B-Q4_K_M` (7.96 vs 7.63) and a 3B Q4_K file (3.79 vs 3.79) were
+  neutral, so it stays opt-in per model.
+
+- **Quickselect top-p sampler** - `Sampler.ApplyTopP` no longer sorts the whole
+  candidate list per token. A three-way quickselect finds the nucleus threshold
+  in expected O(V) and zeroes only tokens below it, keeping the threshold's ties.
+  Chat's default `TopK=0, TopP=0.9` path was the one paying the full sort;
+  greedy and top-k-bounded sampling are unchanged. The extra per-call index
+  rental was removed. Pinned by the large-vocabulary
+  `TopP_ExcludesEverythingBelowTheReferenceThreshold` test.
+
+- **Wide-repack prebuild for TTFT** - `Transformer.PrebuildWideRepacks(progress)`
+  builds every layer's wide repack and the LM head's before the first token, so
+  prefill no longer pays the lazy repack cost. With
+  `TransformerWeights.ReleaseRawAfterRepack` set first, the raw copies are
+  dropped during prebuild rather than during the first forward. Tail rows and
+  budget-refused layers keep their existing lazy/old-path behavior. Progress is
+  reported per block and once for the head. `GgufSmokeProbe ttft <model>
+  [prompt] prebuild` measures the prebuild and remaining first-token time; on
+  `Qwen3.5-2B-Q4_K_M` the 2200U moved ~23.5 s of lazy repack work into prebuild
+  and left an ~11.0 s first token (the lazy total was ~33.2 s).
+
+- **Host builder configuration** - `ChatSession` and `ChatSessionFactory` accept
+  an `IGeneratorBuilderConfigurator` that runs before the builder creates a
+  generator, for both the main and sub-agent paths. Studio uses it to pass Medusa
+  head count, calibration settings and sidecar path without coupling the session
+  to a specific builder type.
+
+- **Generator/cache benchmark** - `GgufSmokeProbe genbench` compares
+  `Standard`, `Standard+MTP`, `Speculative` and calibrated `Medusa` across the
+  float and int8 KV caches on one model load. It reports wall-clock tokens per
+  second after a warmed measurement window, drafts accepted, forwards per token,
+  and whether each run's ids match the standard baseline.
+
+- **Medusa calibration progress and cancellation** - `SelfCalibrate` and
+  `Calibrate` accept a `CancellationToken` and an
+  `IProgress<MedusaCalibrationProgress>`, and the builder exposes
+  `CalibrationCancellationToken` / `CalibrationProgress`. Progress reports the
+  greedy-collection phase and then one update per training epoch with its loss,
+  so a host UI can show movement and cancel cleanly.
+
+### Fixed
+
+- **ZONOS3/ZAC correctness** - the ZAC ConvNeXt depthwise weight is indexed
+  `c*K+k`, the `attn_q_norm` tensor is resolved after the loader's remap, and
+  the attention Q scale, K-cache and qtensor paths are corrected for the hybrid
+  backbone.
+
+- **Speculative decoding silently forced greedy output** - `SpeculativeGenerator`
+  sampled its draft from the same logits as the trunk and accepted it only when
+  it matched the greedy token, emitting the greedy token otherwise. Under
+  greedy sampling that was standard decoding plus snapshot overhead; under
+  temperature/top-p it ignored the sampler entirely. The type now delegates to
+  `StandardGenerator`, so sampling, MTP drafting, prompt-lookup drafting and
+  cache bookkeeping all behave like the standard path. Kept as a compatibility
+  alias for existing builders, samples and saved profiles.
+
 ## [1.1.2.0] - 2026-11-15
 
 ### Added
@@ -824,7 +1008,8 @@ Initial release of SharpMind.
 - **Documentation and getting-started guides** — quick-start, compatibility matrix, and deep dives.
 - **JigSaw kernel dispatch** — pluggable hardware-specific kernel variants selected at runtime without `if`/`switch` ladders.
 
-[Unreleased]: https://github.com/Integral2u/SharpMind
+[Unreleased]: https://github.com/Integral2u/SharpMind/compare/v1.1.3.0...HEAD
+[1.1.3.0]: https://github.com/Integral2u/SharpMind/compare/v1.1.2.0...v1.1.3.0
 [1.0.9.0]: https://github.com/Integral2u/SharpMind/releases/tag/v1.0.9.0
 [1.0.5.0]: https://github.com/Integral2u/SharpMind/releases/tag/v1.0.5.0
 [1.0.4.0]: https://github.com/Integral2u/SharpMind/releases/tag/v1.0.4.0

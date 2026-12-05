@@ -6,6 +6,7 @@ using SharpMind.Inference.Chat;
 using SharpMind.Model;
 using SharpMind.Model.Config;
 using SharpMind.Model.Format;
+using SharpMind.Model.Layers;
 using SharpMind.Tokenization;
 using System.Text.Json.Nodes;
 
@@ -15,12 +16,17 @@ using System.Text.Json.Nodes;
 //
 //   dotnet run --project tools/GgufSmokeProbe -- meta <file>
 //   dotnet run --project tools/GgufSmokeProbe -- run  <file> ["prompt"] [maxTokens=24] [full] [resident] [topk]
-//   dotnet run --project tools/GgufSmokeProbe -- bench <file> ["prompt"] [warmup=16] [measure=64] [full] [resident] [serialmm] [nowide] [reps=3] [ids]
+//   dotnet run --project tools/GgufSmokeProbe -- bench <file> ["prompt"] [warmup=16] [measure=64] [full] [resident] [serialmm] [nowide] [q4kbyte] [reps=3] [ids]
 //   dotnet run --project tools/GgufSmokeProbe -- benchab <file> ["prompt"] [warmup=16] [measure=64] [full] [resident]
 //   dotnet run --project tools/GgufSmokeProbe -- batchbench <file> ["prompt"] [maxBatch=8] [tokens=16] [reps=3]
 //   dotnet run --project tools/GgufSmokeProbe -- mtpcheck <file> ["prompt"] [steps=64]
+//   dotnet run --project tools/GgufSmokeProbe -- medusacheck <file> ["prompt"] [tokens=16] [samples=16] [steps=4]
+//   dotnet run --project tools/GgufSmokeProbe -- genbench <file> ["prompt"] [warmup=8] [measure=32] [heads=FILE] [samples=16] [steps=8]
 //   dotnet run --project tools/GgufSmokeProbe -- widebench [K=896] [N=4864] [iters=200] [chunks=0]
+//   dotnet run --project tools/GgufSmokeProbe -- q4kwidebench [K=2048] [N=4864] [iters=200] [chunks=0]
+//   dotnet run --project tools/GgufSmokeProbe -- widebytebench [q4_0|q2_k] [K=2048] [N=4864] [iters=2000] [chunks=1] [nopair]
 //   dotnet run --project tools/GgufSmokeProbe -- stages <file> ["prompt"] [warmup=16] [measure=48] [full] [resident] [serialmm] [window N]
+//   dotnet run --project tools/GgufSmokeProbe -- ttft <file> ["prompt"] [prebuild] [streaming] [resident] [serialmm]
 //   dotnet run --project tools/GgufSmokeProbe -- bind <file>
 //   dotnet run --project tools/GgufSmokeProbe -- cmp  <fileA> <fileB> <tensor>
 //   dotnet run --project tools/GgufSmokeProbe -- ref  <file> [prompt | @promptfile]
@@ -56,9 +62,18 @@ if (args.Length > 0 && args[0] == "kbench")
 if (args.Length > 0 && args[0] == "widebench")
     return RunWideKernelBench(args);
 
+if (args.Length > 0 && args[0] == "q4kwidebench")
+    return RunKQuantWideBench(args, q6: false);
+
+if (args.Length > 0 && args[0] == "q6kwidebench")
+    return RunKQuantWideBench(args, q6: true);
+
+if (args.Length > 0 && args[0] == "widebytebench")
+    return RunWideByteBench(args);
+
 if (args.Length < 2)
 {
-    Console.Error.WriteLine("usage: meta <file>   |   dump <file> [pattern]   |   bind <file>   |   fwd <file> [full] [resident]   |   fwdmulti <file> <promptfile> [single|...]   |   ref <file> [prompt]   |   run <file> [prompt] [maxTokens] [full] [resident] [topk] [serialmm]   |   bench <file> [prompt] [warmup] [measure] [full] [resident] [serialmm] [nowide] [reps=N] [ids]   |   benchab <file> [prompt] [warmup] [measure] [full] [resident]   |   stages <file> [prompt] [warmup] [measure] [full] [resident] [serialmm]   |   widebench [K] [N] [iters]   |   kbench <q2k|q3k|q4k|q5k|q6k|q8k|q4_0|q4_1|iq4nl|mxfp4|iq4xs|iq2xxs|iq2xs|iq3xxs|iq2s|iq3s|q5_0|q5_1|q8_0|q8_1|f32> [K] [N] [iters] [fma|avx2|scalar|arm64]");
+    Console.Error.WriteLine("usage: meta <file>   |   dump <file> [pattern]   |   bind <file>   |   fwd <file> [full] [resident]   |   fwdmulti <file> <promptfile> [single|...]   |   ref <file> [prompt]   |   run <file> [prompt] [maxTokens] [full] [resident] [topk] [serialmm]   |   bench <file> [prompt] [warmup] [measure] [full] [resident] [serialmm] [nowide] [q4kbyte] [reps=N] [ids]   |   benchab <file> [prompt] [warmup] [measure] [full] [resident]   |   stages <file> [prompt] [warmup] [measure] [full] [resident] [serialmm]   |   ttft <file> [prompt] [prebuild] [streaming] [resident] [serialmm]   |   widebench [K] [N] [iters]   |   q4kwidebench|q6kwidebench [K] [N] [iters] [chunks]   |   widebytebench [q4_0|q2_k|q4_k] [K] [N] [iters] [chunks] [nopair]   |   kbench <q2k|q3k|q4k|q5k|q6k|q8k|q4_0|q4_1|iq4nl|mxfp4|iq4xs|iq2xxs|iq2xs|iq3xxs|iq2s|iq3s|q5_0|q5_1|q8_0|q8_1|f32> [K] [N] [iters] [fma|avx2|scalar|arm64]");
     return 2;
 }
 
@@ -71,6 +86,27 @@ if (!File.Exists(path)) { Console.Error.WriteLine($"file not found: {path}"); re
 
 if (mode == "meta")
     return RunMeta(path);
+
+if (mode == "tok")
+    return RunTokenizer(path, args);
+
+if (mode == "attnres")
+    return RunAttnRes(path, args);
+
+if (mode == "attnrescheck")
+    return RunAttnResCheck(path, args);
+
+if (mode == "padcheck")
+    return RunPadCheck(path, args);
+
+if (mode == "zacdecode")
+    return RunZacDecode(path, args);
+
+if (mode == "qscalecheck")
+    return RunQScaleCheck(path, args);
+
+if (mode == "ttsfind")
+    return RunTtsFind(path, args);
 
 if (mode == "dump")
     return RunDump(path, args);
@@ -90,6 +126,9 @@ if (mode == "benchab")
 if (mode == "stages")
     return await RunStagesAsync(path, args);
 
+if (mode == "ttft")
+    return await RunTtftAsync(path, args);
+
 if (mode == "batchbench")
     return await RunBatchBenchAsync(path, args);
 
@@ -98,6 +137,12 @@ if (mode == "mtpcheck")
 
 if (mode == "rowcheck")
     return await RunRowCheckAsync(path, args);
+
+if (mode == "medusacheck")
+    return await RunMedusaCheckAsync(path, args);
+
+if (mode == "genbench")
+    return await RunGenBenchAsync(path, args);
 
 if (mode == "fwd")
     return RunForward(path, args);
@@ -149,6 +194,9 @@ if (mode == "asr-runtime")
 
 if (mode == "tts-runtime")
     return await RunTtsRuntimeAsync(path, args);
+
+if (mode == "zonos3-tts")
+    return RunZonos3Tts(path, args);
 
 if (mode == "tts-logits")
     return await RunTtsLogitsAsync(path, args);
@@ -683,6 +731,73 @@ static async Task<int> RunLayerImportanceAsync(string path, string[] args)
             Console.WriteLine($"{step.Layers.Length,7}  {string.Join(",", step.Layers),-32} {step.Loss,10:F4} {step.DeltaLoss,+8:F4}");
     }
     return 0;
+}
+
+// `zonos3-tts <backbone> <mmproj> <text> <out.wav> [voice] [maxFrames] [seed] [temperature]`
+static int RunZonos3Tts(string backbonePath, string[] args)
+{
+    if (args.Length < 5)
+    {
+        Console.Error.WriteLine("usage: zonos3-tts <backbone.gguf> <mmproj.gguf> <text> <out.wav> [voice] [maxFrames] [seed] [temperature]");
+        return 2;
+    }
+
+    string mmprojPath = Path.GetFullPath(args[2]);
+    string text = args[3];
+    string wavPath = Path.GetFullPath(args[4]);
+    string voice = args.Length > 5 ? args[5] : SharpMind.Model.Audio.Zonos3TtsRuntime.DefaultVoice;
+    int maxFrames = args.Length > 6 && int.TryParse(args[6], out int mf) ? mf : 512;
+    int? seed = args.Length > 7 && int.TryParse(args[7], out int sd) ? sd : 1234;
+    float temperature = args.Length > 8 && float.TryParse(args[8], out float tp) ? tp : 0.75f;
+
+    try
+    {
+        var metaHelper = ModelFormatHelpers.GetModelMetaHelperFor(ModelFormat.Gguf);
+        metaHelper.Load(backbonePath, null, out _, out var config, out var tokenizer);
+        if (tokenizer is null) { Console.Error.WriteLine("no tokenizer"); return 3; }
+
+        var sharpConfig = config.ForModel();
+        var mapping = sharpConfig.ToJigSawMapping();
+        using var weights = ModelFactory.CreateWeights(
+            config, sharpConfig, QuantizationFactory.Create(mapping), backbonePath,
+            LoadMode.Full, quantizedResident: false, maxParallelLoadDegree: 1);
+        weights.InitializeWeights();
+        using var model = ModelFactory.CreateTransformer(weights, sharpConfig, mapping);
+
+        var frameWatch = System.Diagnostics.Stopwatch.StartNew();
+        using var runtime = new SharpMind.Model.Audio.Zonos3TtsRuntime(model, tokenizer, config, mmprojPath)
+        {
+            Voice = voice,
+            MaxFrames = maxFrames,
+            Seed = seed,
+            Temperature = temperature,
+            FrameSampled = (index, codes) => Console.WriteLine(
+                $"frame {index,3} ({frameWatch.Elapsed.TotalSeconds,6:F1}s): {string.Join(",", codes)}"),
+            EndOfSpeech = (index, codes) => Console.WriteLine(
+                $"EOS at frame {index} ({frameWatch.Elapsed.TotalSeconds:F1}s): {string.Join(",", codes)}"),
+        };
+
+        Console.WriteLine($"voices: {string.Join(", ", runtime.Voices)}");
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        float[] audio = runtime.Synthesize(text);
+        watch.Stop();
+        if (audio.Length == 0)
+        {
+            Console.WriteLine($"ZONOS3-TTS: no audio ({watch.Elapsed.TotalSeconds:F1}s)");
+            return 4;
+        }
+
+        SharpMind.Model.Audio.WavFile.Write(wavPath, audio, SharpMind.Model.Audio.Zonos3TtsRuntime.SampleRate);
+        double seconds = (double)audio.Length / SharpMind.Model.Audio.Zonos3TtsRuntime.SampleRate;
+        Console.WriteLine(
+            $"ZONOS3-TTS ({watch.Elapsed.TotalSeconds:F1}s): {seconds:F2}s, {audio.Length} samples -> {wavPath}");
+        return 0;
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"ZONOS3-TTS FAILED: {ex}");
+        return 1;
+    }
 }
 
 // `tts-logits <backbone> <mmproj> <text>` prints the hidden state and the first depth pass,
@@ -1473,6 +1588,392 @@ static async Task<int> RunToolProbeAsync(string path, string[] args)
     {
         Console.WriteLine($"toolprobe FAILED: {ex}");
         Console.WriteLine(ex.StackTrace);
+        return 1;
+    }
+}
+
+// padcheck <backbone> <mmproj>
+// Compares the backbone's text_vocab row with the sum of the ten audio-pad embeddings.
+// The reference sums the no-text embedding into every voice/silence row, so this must be
+// zero (the token_embd row then equals the pad sum) for the runtime's audio-only rows.
+static int RunPadCheck(string backbonePath, string[] args)
+{
+    if (args.Length < 3) { Console.Error.WriteLine("usage: padcheck <backbone.gguf> <mmproj.gguf>"); return 2; }
+    try
+    {
+        const int hidden = 1024;
+        const int vocab = 4098;
+        const int codebooks = 10;
+        const int padCode = 4097;
+        const int textVocab = 8196;
+
+        using var readerB = new SharpMind.Model.Format.GgufTensorReader(backbonePath);
+        using var readerM = new SharpMind.Model.Format.GgufTensorReader(Path.GetFullPath(args[2]));
+        float[] text = readerB.ReadFloat32("token_embd.weight");
+        float[] audio = readerM.ReadFloat32("a.gen.code.out_embd.weight");
+
+        var pad = new float[hidden];
+        for (int cb = 0; cb < codebooks; cb++)
+        {
+            int row = cb * vocab + padCode;
+            for (int d = 0; d < hidden; d++) pad[d] += audio[row * hidden + d];
+        }
+
+        static (double Rms, double Max) Stats(ReadOnlySpan<float> x)
+        {
+            double sq = 0, max = 0;
+            foreach (float v in x) { sq += v * (double)v; max = Math.Max(max, Math.Abs(v)); }
+            return (Math.Sqrt(sq / x.Length), max);
+        }
+
+        var textRow = text.AsSpan(textVocab * hidden, hidden);
+        var padStats = Stats(pad);
+        var textStats = Stats(textRow);
+        double diffSq = 0, diffMax = 0;
+        for (int d = 0; d < hidden; d++)
+        {
+            double diff = textRow[d] - pad[d];
+            diffSq += diff * diff;
+            diffMax = Math.Max(diffMax, Math.Abs(diff));
+        }
+        Console.WriteLine(
+            $"PADCHECK text_vocab_row rms={textStats.Rms:F6} max={textStats.Max:F6} " +
+            $"pad_sum rms={padStats.Rms:F6} max={padStats.Max:F6} " +
+            $"diff_rms={Math.Sqrt(diffSq / hidden):F6} diff_max={diffMax:F6}");
+        return 0;
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"PADCHECK FAILED: {ex}");
+        return 1;
+    }
+}
+
+// zacdecode <mmproj.gguf> <codes.npy> <out.wav>
+// Decodes frame-major reference codes with the native ZAC decoder.
+static int RunZacDecode(string mmprojPath, string[] args)
+{
+    if (args.Length < 4) { Console.Error.WriteLine("usage: zacdecode <mmproj.gguf> <codes.npy> <out.wav>"); return 2; }
+    try
+    {
+        string npy = args[2];
+        string outPath = Path.GetFullPath(args[3]);
+        using var stream = File.OpenRead(npy);
+        using var reader = new BinaryReader(stream);
+        byte[] magic = reader.ReadBytes(6);
+        if (magic.Length != 6 || magic[0] != 0x93) throw new InvalidDataException("not an npy file");
+        int major = reader.ReadByte();
+        reader.ReadByte();
+        int headerLen = major == 1 ? reader.ReadUInt16() : (int)reader.ReadUInt32();
+        string header = System.Text.Encoding.ASCII.GetString(reader.ReadBytes(headerLen));
+        long dataOffset = (10L + headerLen + 63) / 64 * 64;
+        stream.Position = dataOffset;
+
+        bool int64 = header.Contains("<i8", StringComparison.Ordinal);
+        int cols = 10;
+        var shapeStart = header.IndexOf('(');
+        var shapeEnd = header.IndexOf(')', shapeStart + 1);
+        string shapeText = header[(shapeStart + 1)..shapeEnd];
+        string[] parts = shapeText.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        int rows = int.Parse(parts[0]);
+        if (parts.Length > 1) cols = int.Parse(parts[1]);
+        int count = rows * cols;
+        var codes = new int[count];
+        for (int i = 0; i < count; i++)
+            codes[i] = int64 ? checked((int)reader.ReadInt64()) : reader.ReadInt32();
+
+        using var gguf = new SharpMind.Model.Format.GgufTensorReader(Path.GetFullPath(mmprojPath));
+        using var decoder = new SharpMind.Model.Audio.ZacCodecDecoder(gguf);
+        float[] audio = decoder.Decode(codes, rows);
+        SharpMind.Model.Audio.WavFile.Write(outPath, audio, SharpMind.Model.Audio.ZacCodecDecoder.SampleRate);
+        double rms = 0, peak = 0;
+        foreach (float v in audio) { rms += v * (double)v; peak = Math.Max(peak, Math.Abs(v)); }
+        Console.WriteLine(
+            $"ZACDECODE frames={rows} samples={audio.Length} " +
+            $"seconds={(double)audio.Length / SharpMind.Model.Audio.ZacCodecDecoder.SampleRate:F2} " +
+            $"rms={Math.Sqrt(rms / Math.Max(1, audio.Length)):F4} peak={peak:F4} -> {outPath}");
+        return 0;
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"ZACDECODE FAILED: {ex}");
+        return 1;
+    }
+}
+
+// qscalecheck <file>
+// Shows how attn_q_norm landed in the loaded AttnQScale tensor: the converter expands the
+// per-head temperature, so one axis is constant per head. The GDN/attention forward must
+// read the axis that carries the head value.
+static int RunQScaleCheck(string path, string[] args)
+{
+    try
+    {
+        var metaHelper = ModelFormatHelpers.GetModelMetaHelperFor(ModelFormat.Gguf);
+        metaHelper.Load(path, null, out _, out var config, out _);
+        var sharpConfig = config.ForModel();
+        var mapping = sharpConfig.ToJigSawMapping();
+        using var weights = ModelFactory.CreateWeights(
+            config, sharpConfig, QuantizationFactory.Create(mapping), path,
+            LoadMode.Full, quantizedResident: true, maxParallelLoadDegree: 1);
+        weights.InitializeWeights();
+
+        int heads = config.NumHeads;
+        foreach (int layer in new[] { 3, 7 })
+        {
+            var scale = weights.Blocks[layer].AttnQScale;
+            if (scale is null) { Console.WriteLine($"layer {layer}: no AttnQScale"); continue; }
+            int headDim = config.HeadDimForLayer(layer);
+            var data = scale.Data;
+            double varRow = 0, varCol = 0;
+            // row-major [d*heads+h] (what the forward uses), column-major [h*headDim+d]
+            for (int h = 0; h < heads; h++)
+            {
+                double meanA = 0, meanB = 0;
+                for (int d = 0; d < headDim; d++) { meanA += data[d * heads + h]; meanB += data[h * headDim + d]; }
+                meanA /= headDim; meanB /= headDim;
+                for (int d = 0; d < headDim; d++)
+                {
+                    double a = data[d * heads + h] - meanA;
+                    double b = data[h * headDim + d] - meanB;
+                    varRow += a * a;
+                    varCol += b * b;
+                }
+            }
+            Console.WriteLine(
+                $"layer {layer} shape=[{scale.Shape[0]},{scale.Shape[1]}] " +
+                $"var[d*heads+h]={varRow / (heads * headDim):G6} " +
+                $"var[h*headDim+d]={varCol / (heads * headDim):G6} " +
+                $"first16={string.Join(',', data[..Math.Min(16, data.Length)].ToArray().Select(v => v.ToString("G4")))}");
+        }
+        return 0;
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"QSCALECHECK FAILED: {ex}");
+        return 1;
+    }
+}
+
+// ttsfind <backbone.gguf> <zonos3|lfm3>
+// Mirrors Studio's architecture-aware projector selection against the real model folder.
+static int RunTtsFind(string modelPath, string[] args)
+{
+    try
+    {
+        string kind = args.Length > 2 ? args[2].ToLowerInvariant() : "zonos3";
+        bool zonos = kind.StartsWith("zonos", StringComparison.Ordinal);
+        string? projector = zonos
+            ? SharpMind.Model.Audio.TtsProjector.Find(
+                modelPath, SharpMind.Model.Audio.Zonos3TtsRuntime.IsTtsProjector)
+            : SharpMind.Model.Audio.TtsProjector.Find(
+                modelPath, SharpMind.Model.Audio.Lfm3TtsRuntime.IsTtsProjector);
+        Console.WriteLine($"TTSFIND {kind}: {projector ?? "<none>"}");
+        if (projector is not null && zonos)
+            Console.WriteLine("voices: " + string.Join(", ",
+                SharpMind.Model.Audio.Zonos3TtsRuntime.ListVoices(projector)));
+        return 0;
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"TTSFIND FAILED: {ex}");
+        return 1;
+    }
+}
+
+// attnrescheck <file> [rows=200]
+// Compares one batch prefill with the same rows fed one at a time: a causal model must
+// produce the same final hidden state either way.
+static int RunAttnResCheck(string path, string[] args)
+{
+    int rows = args.Length > 2 && int.TryParse(args[2], out int r) ? Math.Max(2, r) : 200;
+    try
+    {
+        var metaHelper = ModelFormatHelpers.GetModelMetaHelperFor(ModelFormat.Gguf);
+        metaHelper.Load(path, null, out _, out var config, out _);
+        var sharpConfig = config.ForModel();
+        var mapping = sharpConfig.ToJigSawMapping();
+        using var weights = ModelFactory.CreateWeights(
+            config, sharpConfig, QuantizationFactory.Create(mapping), path,
+            LoadMode.Full, quantizedResident: true, maxParallelLoadDegree: 1);
+        weights.InitializeWeights();
+        using var model = ModelFactory.CreateTransformer(weights, sharpConfig, mapping);
+
+        int hidden = config.HiddenDim;
+        using var embeddings = new Tensor<float>(rows, hidden);
+        for (int i = 0; i < embeddings.Data.Length; i++)
+            embeddings.Data[i] = ((i * 37 % 101) - 50) * 0.02f;
+
+        var builder = new KVCacherBuilder();
+        IKVCache[] NewCaches()
+        {
+            var caches = new IKVCache[config.NumLayers];
+            for (int i = 0; i < caches.Length; i++)
+                caches[i] = config.IsRecurrentLayer(i)
+                    ? new DeltaNetCache(config.SsmConvKernel, config.SsmConvDim,
+                        config.SsmTimeStepRank, config.SsmStateSize,
+                        config.SsmValueHeadDim, 1, config.MaxSeqLen)
+                    : builder.CreateKVCache(1, config.NumKvHeads, config.MaxSeqLen,
+                        config.HeadDimForLayer(i));
+            return caches;
+        }
+
+        var batchLast = new float[hidden];
+        var batchCaches = NewCaches();
+        try
+        {
+            using var output = model.ForwardAttnResHidden(embeddings, batchCaches, 0);
+            output.Data.Slice((rows - 1) * hidden, hidden).CopyTo(batchLast);
+        }
+        finally
+        {
+            foreach (var cache in batchCaches)
+                if (cache is IDisposable disposable) disposable.Dispose();
+        }
+
+        var seqLast = new float[hidden];
+        var seqCaches = NewCaches();
+        try
+        {
+            for (int i = 0; i < rows; i++)
+            {
+                using var row = new Tensor<float>(1, hidden);
+                embeddings.Data.Slice(i * hidden, hidden).CopyTo(row.Data);
+                using var output = model.ForwardAttnResHidden(row, seqCaches, i);
+                if (i == rows - 1) output.Data[..hidden].CopyTo(seqLast);
+            }
+        }
+        finally
+        {
+            foreach (var cache in seqCaches)
+                if (cache is IDisposable disposable) disposable.Dispose();
+        }
+
+        double diffSq = 0, batchSq = 0, seqSq = 0, maxDiff = 0;
+        for (int i = 0; i < hidden; i++)
+        {
+            double d = batchLast[i] - seqLast[i];
+            diffSq += d * d;
+            batchSq += batchLast[i] * batchLast[i];
+            seqSq += seqLast[i] * seqLast[i];
+            maxDiff = Math.Max(maxDiff, Math.Abs(d));
+        }
+        Console.WriteLine(
+            $"ATTNRESCHECK rows={rows} rmsDiff={Math.Sqrt(diffSq / hidden):G6} " +
+            $"maxDiff={maxDiff:G6} batchRms={Math.Sqrt(batchSq / hidden):G6} " +
+            $"seqRms={Math.Sqrt(seqSq / hidden):G6}");
+        return 0;
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"ATTNRESCHECK FAILED: {ex}");
+        return 1;
+    }
+}
+
+// attnres <file> [rows=2]
+static int RunAttnRes(string path, string[] args)
+{
+    int rows = args.Length > 2 && int.TryParse(args[2], out int r) ? Math.Max(1, r) : 2;
+    try
+    {
+        var metaHelper = ModelFormatHelpers.GetModelMetaHelperFor(ModelFormat.Gguf);
+        metaHelper.Load(path, null, out _, out var config, out _);
+        var sharpConfig = config.ForModel();
+        var mapping = sharpConfig.ToJigSawMapping();
+        using var weights = ModelFactory.CreateWeights(
+            config, sharpConfig, QuantizationFactory.Create(mapping), path,
+            LoadMode.Full, quantizedResident: true, maxParallelLoadDegree: 1);
+        weights.InitializeWeights();
+        using var model = ModelFactory.CreateTransformer(weights, sharpConfig, mapping);
+
+        int hidden = config.HiddenDim;
+        using var embeddings = new Tensor<float>(rows, hidden);
+        for (int i = 0; i < embeddings.Data.Length; i++)
+            embeddings.Data[i] = ((i % 7) - 3) * 0.01f;
+
+        var builder = new KVCacherBuilder();
+        var caches = new IKVCache[config.NumLayers];
+        for (int i = 0; i < caches.Length; i++)
+            caches[i] = config.IsRecurrentLayer(i)
+                ? new DeltaNetCache(config.SsmConvKernel, config.SsmConvDim,
+                    config.SsmTimeStepRank, config.SsmStateSize,
+                    config.SsmValueHeadDim, 1, config.MaxSeqLen)
+                : builder.CreateKVCache(1, config.NumKvHeads, config.MaxSeqLen,
+                    config.HeadDimForLayer(i));
+
+        try
+        {
+            using var output = model.ForwardAttnResHidden(embeddings, caches, 0);
+            double sum = 0, max = 0, sumsq = 0;
+            foreach (float v in output.Data)
+            {
+                sum += v;
+                sumsq += v * v;
+                max = Math.Max(max, Math.Abs(v));
+            }
+            Console.WriteLine(
+                $"ATTNRES rows={rows} out={output.ElementCount} sum={sum:F4} " +
+                $"rms={Math.Sqrt(sumsq / output.ElementCount):F4} max={max:F4}");
+            return 0;
+        }
+        finally
+        {
+            foreach (var cache in caches) cache.Dispose();
+        }
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"ATTNRES FAILED: {ex}");
+        return 1;
+    }
+}
+
+// tok <file> ["prompt"] [token-pattern]
+static int RunTokenizer(string path, string[] args)
+{
+    string prompt = args.Length > 2 ? args[2] : "Hello";
+    string pattern = args.Length > 3 ? args[3] : "";
+    try
+    {
+        var metaHelper = ModelFormatHelpers.GetModelMetaHelperFor(ModelFormat.Gguf);
+        metaHelper.Load(path, null, out _, out _, out var tokenizer);
+        if (tokenizer is null)
+        {
+            Console.WriteLine("OK  no tokenizer in file");
+            return 0;
+        }
+
+        Console.WriteLine(
+            $"TOK pre={tokenizer.GgufPreTokenizer ?? "-"} model={tokenizer.GgufTokenizerModel ?? "-"} " +
+            $"vocab={tokenizer.VocabSize} sp={tokenizer.UseSentencePieceMerge} " +
+            $"bos={tokenizer.BosId} eos={tokenizer.EosId}");
+
+        int[] ids = tokenizer.Encode(prompt, addBos: true, addEos: false);
+        Console.WriteLine($"encode \"{prompt}\" -> {ids.Length} ids: {string.Join(',', ids.Take(64))}");
+        if (ids.Length > 0)
+        {
+            foreach (int id in ids.Take(64))
+                Console.Write($"[{id}]={tokenizer.IdToToken(id)} ");
+            Console.WriteLine();
+        }
+
+        if (pattern.Length > 0)
+        {
+            int shown = 0;
+            for (int id = 0; id < tokenizer.VocabSize && shown < 40; id++)
+            {
+                string token = tokenizer.IdToToken(id);
+                if (!token.Contains(pattern, StringComparison.OrdinalIgnoreCase)) continue;
+                Console.WriteLine($"  {id}: {token}");
+                shown++;
+            }
+        }
+        return 0;
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"FAILED: {ex}");
         return 1;
     }
 }
@@ -2383,7 +2884,258 @@ static async Task<int> RunRowCheckAsync(string path, string[] args)
     return 0;
 }
 
-// bench <file> [prompt] [warmup=16] [measure=64] [full] [resident] [serialmm] [nowide] [reps=3] [ids]
+// medusacheck <file> ["prompt"] [tokens=16] [samples=16] [steps=4] [heads=FILE]
+//
+// Compares random versus self-calibrated Medusa heads on the same model. Medusa
+// can only change throughput, so all three runs must emit the same greedy ids;
+// the interesting numbers are draft acceptance and forwards per token. Passing a
+// head file calibrates and saves it on the first run, then loads it after that.
+static async Task<int> RunMedusaCheckAsync(string path, string[] args)
+{
+    string prompt = args.Length > 2 ? args[2] : "The capital of France is";
+    int tokens = args.Length > 3 && int.TryParse(args[3], out int t) ? Math.Max(1, t) : 16;
+    int samples = args.Length > 4 && int.TryParse(args[4], out int s) ? Math.Max(1, s) : 16;
+    int steps = args.Length > 5 && int.TryParse(args[5], out int st) ? Math.Max(1, st) : 4;
+    string? headFile = args.Length > 6 && !string.IsNullOrWhiteSpace(args[6]) ? args[6] : null;
+
+    ModelFormatHelpers.GetModelMetaHelperFor(ModelFormat.Gguf)
+        .Load(path, null, out _, out var modelConfig, out var tokenizer);
+    if (tokenizer is null) { Console.Error.WriteLine("no tokenizer"); return 3; }
+
+    var sharpConfig = modelConfig.ForModel();
+    var mapping = sharpConfig.ToJigSawMapping();
+    using var weights = ModelFactory.CreateWeights(
+        modelConfig, sharpConfig, QuantizationFactory.Create(mapping), path,
+        LoadMode.Full, quantizedResident: false, maxParallelLoadDegree: 1);
+    weights.InitializeWeights();
+    using var model = ModelFactory.CreateTransformer(weights, sharpConfig, mapping);
+
+    int[] promptIds = tokenizer.Encode(prompt, addBos: true, addEos: false);
+
+    var genCfg = new GenerationConfig
+    {
+        MaxNewTokens = tokens,
+        RepetitionPenalty = 1f,
+        Stream = false,
+    };
+
+    async Task<int[]> RunAsync(IGenerator<KVCacherBuilder> generator)
+    {
+        await foreach (var _ in generator.GenerateFromTokensAsync(
+                           promptIds, SamplingConfig.Greedy, genCfg))
+        {
+        }
+        return generator.CurrentGeneratedIds!.ToArray();
+    }
+
+    async Task<(int[] Ids, MedusaStats Stats, MedusaCalibrationResult? Calibration, MedusaHeadLoadResult? Load)>
+        RunMedusaAsync(bool calibrate)
+    {
+        var builder = new MedusaGeneratorBuilder<KVCacherBuilder>
+        {
+            NumHeads = 3,
+            CalibrationSamples = calibrate ? samples : 0,
+            CalibrationPrompt = calibrate ? prompt : null,
+            CalibrationSteps = steps,
+            CalibrationLearningRate = 0.02f,
+            MedusaHeadsPath = calibrate ? headFile : null,
+            CalibrationFingerprint = calibrate ? Path.GetFileName(path) : null,
+        };
+        using var generator = builder.CreateGenerator(
+            model, tokenizer, addBos: true, addEos: false, caches: null, seed: 1);
+        int[] ids = await RunAsync(generator);
+        var medusa = (MedusaGenerator<KVCacherBuilder>)generator;
+        return (ids, medusa.Stats, medusa.Calibration, builder.LastHeadLoad);
+    }
+
+    using var standard = new StandardGeneratorBuilder<KVCacherBuilder>()
+        .CreateGenerator(model, tokenizer, addBos: true, addEos: false, caches: null, seed: 1);
+    int[] standardIds = await RunAsync(standard);
+
+    var random = await RunMedusaAsync(calibrate: false);
+    var calibrated = await RunMedusaAsync(calibrate: true);
+
+    Console.WriteLine($"medusacheck: {Path.GetFileName(path)} prompt=\"{prompt}\" " +
+                      $"promptTokens={promptIds.Length} tokens={tokens} samples={samples} steps={steps}" +
+                      (headFile is null ? "" : $" heads={Path.GetFileName(headFile)}"));
+    Console.WriteLine($"  standard   ids={string.Join(',', standardIds)}");
+    Console.WriteLine($"  random     ids={string.Join(',', random.Ids)} " +
+                      $"accept={random.Stats.DraftAcceptanceRate:P1} " +
+                      $"fwd/token={random.Stats.ForwardsPerToken:F2} rounds={random.Stats.Rounds}");
+    string loss = calibrated.Calibration is { } c ? c.FinalLoss.ToString("F4") : "n/a";
+    Console.WriteLine($"  calibrated ids={string.Join(',', calibrated.Ids)} " +
+                      $"accept={calibrated.Stats.DraftAcceptanceRate:P1} " +
+                      $"fwd/token={calibrated.Stats.ForwardsPerToken:F2} " +
+                      $"rounds={calibrated.Stats.Rounds} loss={loss} " +
+                      $"heads={calibrated.Load}");
+    Console.WriteLine($"  random matches standard:     {random.Ids.SequenceEqual(standardIds)}");
+    Console.WriteLine($"  calibrated matches standard: {calibrated.Ids.SequenceEqual(standardIds)}");
+    return 0;
+}
+
+// genbench <file> ["prompt"] [warmup=8] [measure=32] [heads=FILE] [samples=16] [steps=8]
+//
+// Wall-clock comparison of the decoding paths on one model load. Unlike the
+// per-fragment numbers a streaming host sees, the reported rate starts after
+// warmup and divides accepted tokens by elapsed time. Every run uses the same
+// prompt and seed, so the ids must match Standard exactly.
+static async Task<int> RunGenBenchAsync(string path, string[] args)
+{
+    string prompt = args.Length > 2 ? args[2] : "The capital of France is";
+    int warmup = args.Length > 3 && int.TryParse(args[3], out int w) ? Math.Max(1, w) : 8;
+    int measure = args.Length > 4 && int.TryParse(args[4], out int m) ? Math.Max(1, m) : 32;
+    string? headFile = args.Length > 5 && !string.IsNullOrWhiteSpace(args[5]) ? args[5] : null;
+    int samples = args.Length > 6 && int.TryParse(args[6], out int s) ? Math.Max(1, s) : 16;
+    int steps = args.Length > 7 && int.TryParse(args[7], out int st) ? Math.Max(1, st) : 8;
+
+    ModelFormatHelpers.GetModelMetaHelperFor(ModelFormat.Gguf)
+        .Load(path, null, out _, out var modelConfig, out var tokenizer);
+    if (tokenizer is null) { Console.Error.WriteLine("no tokenizer"); return 3; }
+
+    var sharpConfig = modelConfig.ForModel();
+    var mapping = sharpConfig.ToJigSawMapping();
+    using var weights = ModelFactory.CreateWeights(
+        modelConfig, sharpConfig, QuantizationFactory.Create(mapping), path,
+        LoadMode.Full, quantizedResident: false, maxParallelLoadDegree: 1);
+    weights.InitializeWeights();
+    using var model = ModelFactory.CreateTransformer(weights, sharpConfig, mapping);
+
+    int[] promptIds = tokenizer.Encode(prompt, addBos: true, addEos: false);
+    var baseCfg = new GenerationConfig
+    {
+        MaxNewTokens = warmup + measure,
+        RepetitionPenalty = 1f,
+        Stream = true,
+    };
+
+    // The first run of a decode loop pays tier-0 JIT and can read 2-3x slower
+    // than the same code after promotion. Warm each distinct path before timing.
+    async Task WarmAsync<TCache>(IGeneratorBuilder<TCache> builder, int tokens,
+        GenerationConfig? genCfg = null)
+        where TCache : IKVCacheBuilder, new()
+    {
+        using var generator = builder.CreateGenerator(
+            model, tokenizer, addBos: true, addEos: false, caches: null, seed: 1);
+        var cfg = (genCfg ?? baseCfg) with { MaxNewTokens = tokens };
+        int seen = 0;
+        await foreach (var _ in generator.GenerateFromTokensAsync(
+                           promptIds, SamplingConfig.Greedy, cfg))
+        {
+            if (++seen >= tokens) break;
+        }
+    }
+
+    async Task<(int[] Ids, int Tokens, double Tps, double MsPerToken,
+        (int Drafted, int Accepted) Mtp, MedusaStats? Medusa)>
+        RunAsync<TCache>(IGeneratorBuilder<TCache> builder, GenerationConfig genCfg)
+        where TCache : IKVCacheBuilder, new()
+    {
+        using var generator = builder.CreateGenerator(
+            model, tokenizer, addBos: true, addEos: false, caches: null, seed: 1);
+
+        int consumed = 0;
+        long start = 0;
+        await foreach (var _ in generator.GenerateFromTokensAsync(
+                           promptIds, SamplingConfig.Greedy, genCfg))
+        {
+            consumed++;
+            if (consumed == warmup) start = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (consumed >= warmup + measure) break;
+        }
+
+        long end = System.Diagnostics.Stopwatch.GetTimestamp();
+        int tokens = Math.Max(0, consumed - warmup);
+        double ms = start == 0 ? 0 : (end - start) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        double tps = ms > 0 ? tokens / (ms / 1000.0) : 0;
+        double msPerToken = tokens > 0 && ms > 0 ? ms / tokens : 0;
+
+        var mtp = generator switch
+        {
+            StandardGenerator<TCache> standard => standard.MtpStats,
+            SpeculativeGenerator<TCache> speculative => speculative.MtpStats,
+            _ => (0, 0),
+        };
+        MedusaStats? medusa = generator is MedusaGenerator<TCache> medusaGenerator
+            ? medusaGenerator.Stats
+            : null;
+
+        return (generator.CurrentGeneratedIds?.ToArray() ?? [], tokens, tps, msPerToken, mtp, medusa);
+    }
+
+    void Print(string name, (int[] Ids, int Tokens, double Tps, double MsPerToken,
+        (int Drafted, int Accepted) Mtp, MedusaStats? Medusa) run, int[]? baseline)
+    {
+        string match = baseline is null ? "base" : run.Ids.SequenceEqual(baseline) ? "match" : "DIFF";
+        string extra = run.Medusa is { } medusa
+            ? $"accept={medusa.DraftAcceptanceRate:P1} fwd/tok={medusa.ForwardsPerToken:F2}"
+            : $"mtp={run.Mtp.Drafted}/{run.Mtp.Accepted}";
+        Console.WriteLine(
+            $"  {name,-16} tokens={run.Tokens,3} tps={run.Tps,7:F2} ms/tok={run.MsPerToken,8:F1} " +
+            $"{extra} ids={match}");
+    }
+
+    await WarmAsync(new StandardGeneratorBuilder<KVCacherBuilder>(), Math.Max(32, warmup));
+    var standard = await RunAsync(new StandardGeneratorBuilder<KVCacherBuilder>(), baseCfg);
+
+    Console.WriteLine($"genbench: {Path.GetFileName(path)} prompt=\"{prompt}\" " +
+                      $"promptTokens={promptIds.Length} warmup={warmup} measure={measure}" +
+                      (headFile is null ? "" : $" heads={Path.GetFileName(headFile)}"));
+    Print("standard+kv", standard, null);
+
+    try
+    {
+        await WarmAsync(new StandardGeneratorBuilder<Int8KVCacherBuilder>(), Math.Max(32, warmup));
+        var int8 = await RunAsync(new StandardGeneratorBuilder<Int8KVCacherBuilder>(), baseCfg);
+        Print("standard+int8", int8, standard.Ids);
+        if (!int8.Ids.SequenceEqual(standard.Ids))
+            Console.WriteLine("                   (int8 KV is lossy; ids may diverge)");
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"  standard+int8    unsupported: {ex.GetType().Name}: {ex.Message}");
+    }
+
+    if (modelConfig.NextnPredictLayers > 0)
+    {
+        var mtpCfg = baseCfg with { MtpDraft = true, MtpDraftTokens = 4 };
+        await WarmAsync(new StandardGeneratorBuilder<KVCacherBuilder>(), Math.Max(32, warmup), mtpCfg);
+        var mtp = await RunAsync(new StandardGeneratorBuilder<KVCacherBuilder>(), mtpCfg);
+        Print("standard+mtp", mtp, standard.Ids);
+    }
+    else
+    {
+        Console.WriteLine("  standard+mtp     skipped (model has no MTP head)");
+    }
+
+    var speculative = await RunAsync(new SpeculativeGeneratorBuilder<KVCacherBuilder>(), baseCfg);
+    Print("speculative+kv", speculative, standard.Ids);
+
+    if (headFile is not null)
+    {
+        bool exists = File.Exists(headFile);
+        var medusaBuilder = new MedusaGeneratorBuilder<KVCacherBuilder>
+        {
+            NumHeads = 3,
+            CalibrationSamples = exists ? 0 : samples,
+            CalibrationPrompt = exists ? null : prompt,
+            CalibrationSteps = steps,
+            CalibrationLearningRate = 0.02f,
+            MedusaHeadsPath = headFile,
+            CalibrationFingerprint = Path.GetFileName(path),
+        };
+        await WarmAsync(medusaBuilder, Math.Max(8, warmup));
+        var medusa = await RunAsync(medusaBuilder, baseCfg);
+        Print($"medusa+{(exists ? "load" : "cal")}", medusa, standard.Ids);
+    }
+    else
+    {
+        Console.WriteLine("  medusa           skipped (pass a head file to load or calibrate)");
+    }
+
+    return 0;
+}
+
+// bench <file> [prompt] [warmup=16] [measure=64] [full] [resident] [serialmm] [nowide] [q4kbyte] [reps=3] [ids]
 //
 // Profiler-off decode throughput. Each repetition gets a fresh KV cache and runs
 // the same greedy raw generation; the reported window starts after `warmup` and
@@ -2406,6 +3158,7 @@ static async Task<int> RunBenchAsync(string path, string[] args)
     bool resident = args.Any(a => a.Equals("resident", StringComparison.OrdinalIgnoreCase));
     bool serialMm = args.Any(a => a.Equals("serialmm", StringComparison.OrdinalIgnoreCase));
     bool noWide = args.Any(a => a.Equals("nowide", StringComparison.OrdinalIgnoreCase));
+    bool q4kByte = args.Any(a => a.Equals("q4kbyte", StringComparison.OrdinalIgnoreCase));
     bool printIds = args.Any(a => a.Equals("ids", StringComparison.OrdinalIgnoreCase));
     int reps = 3;
     int chunkOverride = 0;
@@ -2443,10 +3196,12 @@ static async Task<int> RunBenchAsync(string path, string[] args)
 
     bool oldWide = Q8_0WideWeights.Enabled;
     int oldChunks = Q8_0WideWeights.ParallelChunkOverride;
+    bool oldQ4KByte = WideByteWeights.UseForQ4K;
     try
     {
         if (noWide) Q8_0WideWeights.Enabled = false;
         Q8_0WideWeights.ParallelChunkOverride = chunkOverride;
+        WideByteWeights.UseForQ4K = q4kByte;
 
         var sharpConfig = modelConfig.ForModel();
         var mapping = sharpConfig.ToJigSawMapping(null, serialMm ? false : null);
@@ -2526,7 +3281,7 @@ static async Task<int> RunBenchAsync(string path, string[] args)
         Console.WriteLine($"BENCH median {medTps:F2} tok/s  {medMs:F2} ms/tok  {medAlloc} B/tok  " +
                           $"reps={results.Count} warmup={warmup} measure={measure} " +
                           $"mode={(full ? "Full" : "Streaming")} resident={resident} " +
-                          $"serialmm={serialMm} nowide={noWide} " +
+                          $"serialmm={serialMm} nowide={noWide} q4kbyte={q4kByte} " +
                           $"chunks={(chunkOverride == 0 ? "auto" : chunkOverride)} cores={Environment.ProcessorCount}");
         Console.WriteLine($"OUT: {results[0].Text}");
         if (printIds)
@@ -2547,6 +3302,7 @@ static async Task<int> RunBenchAsync(string path, string[] args)
     {
         Q8_0WideWeights.Enabled = oldWide;
         Q8_0WideWeights.ParallelChunkOverride = oldChunks;
+        WideByteWeights.UseForQ4K = oldQ4KByte;
     }
 }
 
@@ -2844,7 +3600,96 @@ static async Task<int> RunStagesAsync(string path, string[] args)
     }
 }
 
-// widebench [K=896] [N=4864] [iters=200]
+// ttft <file> ["prompt"] [prebuild] [streaming] [resident] [serialmm]
+//
+// Times the first generated fragment after model load, optionally after
+// Transformer.PrebuildWideRepacks. With `prebuild` it also sets
+// ReleaseRawAfterRepack so the block raw bytes are dropped during prebuild.
+static async Task<int> RunTtftAsync(string path, string[] args)
+{
+    string prompt = args.Length > 2 ? args[2] : "The capital of France is";
+    if (prompt.Length > 1 && prompt[0] == '@')
+    {
+        string pf = prompt[1..];
+        if (File.Exists(pf)) prompt = File.ReadAllText(pf);
+    }
+
+    bool prebuild = args.Any(a => a.Equals("prebuild", StringComparison.OrdinalIgnoreCase));
+    bool full = !args.Any(a => a.Equals("streaming", StringComparison.OrdinalIgnoreCase));
+    bool resident = args.Any(a => a.Equals("resident", StringComparison.OrdinalIgnoreCase));
+    bool serialMm = args.Any(a => a.Equals("serialmm", StringComparison.OrdinalIgnoreCase));
+
+    ModelMetaData meta;
+    ModelConfig modelConfig;
+    Tokenizer? tokenizer;
+    try
+    {
+        var metaHelper = ModelFormatHelpers.GetModelMetaHelperFor(ModelFormat.Gguf);
+        metaHelper.Load(path, null, out meta, out modelConfig, out tokenizer);
+    }
+    catch (NotSupportedException ex)
+    {
+        Console.WriteLine($"UNSUPPORTED (loud fail): {ex.Message}");
+        return 3;
+    }
+
+    if (tokenizer == null)
+    {
+        Console.WriteLine("OK  meta/config loaded; no tokenizer in file (embedding-only model?) -> verification stops here.");
+        return 0;
+    }
+
+    try
+    {
+        var sharpConfig = modelConfig.ForModel();
+        var mapping = sharpConfig.ToJigSawMapping(null, serialMm ? false : null);
+        using var weights = ModelFactory.CreateWeights(
+            modelConfig, sharpConfig, QuantizationFactory.Create(mapping), path,
+            full ? LoadMode.Full : LoadMode.Streaming, quantizedResident: resident);
+        weights.InitializeWeights();
+
+        if (prebuild) weights.ReleaseRawAfterRepack = true;
+        using var model = ModelFactory.CreateTransformer(weights, sharpConfig, mapping);
+
+        double prebuildMs = 0;
+        if (prebuild)
+        {
+            var pb = System.Diagnostics.Stopwatch.StartNew();
+            model.PrebuildWideRepacks();
+            pb.Stop();
+            prebuildMs = pb.Elapsed.TotalMilliseconds;
+        }
+
+        using var gen = new StandardGeneratorBuilder<KVCacherBuilder>()
+            .CreateGenerator(model, tokenizer, addBos: true, addEos: false, caches: null);
+        var sample = new SamplingConfig { Temperature = 0f, TopK = 1 };
+        var genCfg = new GenerationConfig { MaxNewTokens = 1, Stream = true };
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await using var enumerator = gen.GenerateAsync(prompt, sample, genCfg).GetAsyncEnumerator();
+        bool produced = await enumerator.MoveNextAsync();
+        sw.Stop();
+
+        Console.WriteLine(
+            $"TTFT {Path.GetFileName(path)}  prompt=\"{prompt}\"  " +
+            $"mode={(full ? "Full" : "Streaming")} resident={resident} " +
+            $"prebuild={prebuild} prebuildMs={prebuildMs:F1} " +
+            $"ttftMs={sw.Elapsed.TotalMilliseconds:F1} produced={produced} " +
+            $"rawEvicted={weights.RawEvicted} cores={Environment.ProcessorCount}");
+        return produced ? 0 : 4;
+    }
+    catch (NotSupportedException ex)
+    {
+        Console.WriteLine($"\nUNSUPPORTED (loud fail): {ex.Message}");
+        return 3;
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"\nFAILED: {ex}");
+        return 1;
+    }
+}
+
 //
 // Exercises the production Q8_0 wide decode path (scratch + chunk scheduling)
 // without a model. Short kbench-style runs are dominated by timer noise, so this
@@ -2906,6 +3751,206 @@ static unsafe int RunWideKernelBench(string[] args)
         System.Runtime.InteropServices.NativeMemory.AlignedFree(input);
         System.Runtime.InteropServices.NativeMemory.AlignedFree(output);
     }
+}
+
+// q4kwidebench|q6kwidebench [K=2048] [N=4864] [iters=200] [chunks=0]
+//
+// Exercises a wide K-quant decode path against the production FMA kernel.
+// Warmup runs past tiered-JIT promotion so a short run is not measuring tier-0.
+static unsafe int RunKQuantWideBench(string[] args, bool q6)
+{
+    int K = args.Length > 1 && int.TryParse(args[1], out int kv) ? kv : 2048;
+    int N = args.Length > 2 && int.TryParse(args[2], out int nv) ? nv : 4864;
+    int iters = args.Length > 3 && int.TryParse(args[3], out int iv) ? iv : 200;
+    int chunks = args.Length > 4 && int.TryParse(args[4], out int cv) ? cv : 0;
+    string kind = q6 ? "q6kwide" : "q4kwide";
+
+    if (K <= 0 || K % 256 != 0 || N < 8 || iters <= 0 || chunks < 0)
+    {
+        Console.Error.WriteLine($"{kind}bench needs K>0 (multiple of 256), N>=8, iters>0, chunks>=0");
+        return 2;
+    }
+
+    int blockBytes = q6 ? 210 : 144;
+    long wBytes = (long)N * (K / 256) * blockBytes;
+    if (wBytes > Array.MaxLength) { Console.Error.WriteLine($"{kind}bench weights too large"); return 2; }
+
+    byte[] raw = new byte[wBytes];
+    for (long off = 0; off < wBytes; off += blockBytes)
+    {
+        if (q6)
+        {
+            raw[off + 208] = 0x00; raw[off + 209] = 0x3C; // d = 1.0
+            for (int i = 0; i < 208; i++) raw[off + i] = (byte)((i * 37) & 0xFF);
+        }
+        else
+        {
+            raw[off] = 0x00; raw[off + 1] = 0x3C; // d = 1.0
+            raw[off + 2] = 0x00; raw[off + 3] = 0x3C; // dmin = 1.0
+            for (int i = 4; i < 144; i++) raw[off + i] = (byte)((i * 37) & 0xFF);
+        }
+    }
+
+    Q4KWideWeights? wide4 = q6 ? null : Q4KWideWeights.TryCreate(raw, K, N);
+    Q6KWideWeights? wide6 = q6 ? Q6KWideWeights.TryCreate(raw, K, N) : null;
+    if (wide4 is null && wide6 is null)
+    {
+        Console.Error.WriteLine($"{kind}bench: repack refused the shape");
+        return 2;
+    }
+
+    var input = new float[K];
+    for (int i = 0; i < K; i++) input[i] = (i % 7 - 3) * 0.1f;
+    var output = new float[N];
+
+    int oldChunks = q6 ? Q6KWideWeights.ParallelChunkOverride : Q4KWideWeights.ParallelChunkOverride;
+    if (q6) Q6KWideWeights.ParallelChunkOverride = chunks;
+    else Q4KWideWeights.ParallelChunkOverride = chunks;
+    try
+    {
+        fixed (float* pIn = input)
+        fixed (float* pOut = output)
+        fixed (byte* pRaw = raw)
+        {
+            long pin = (long)pIn, pout = (long)pOut, praw = (long)pRaw;
+            void Wide()
+            {
+                if (q6) wide6!.MatMul((float*)pin, (float*)pout, 1);
+                else wide4!.MatMul((float*)pin, (float*)pout, 1);
+            }
+            void Fma()
+            {
+                if (q6) QuantizationKernels.QuantizedMatMulQ6K_Parallel_FMA(
+                    (float*)pin, (byte*)praw, (float*)pout, 1, K, N);
+                else QuantizationKernels.QuantizedMatMulQ4K_Parallel_FMA(
+                    (float*)pin, (byte*)praw, (float*)pout, 1, K, N);
+            }
+
+            for (int i = 0; i < 20; i++) Wide();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            for (int i = 0; i < iters; i++) Wide();
+            sw.Stop();
+            double wideGmac = (double)iters * K * N / 1e9 / sw.Elapsed.TotalSeconds;
+
+            for (int i = 0; i < 20; i++) Fma();
+            sw.Restart();
+            for (int i = 0; i < iters; i++) Fma();
+            sw.Stop();
+            double fmaGmac = (double)iters * K * N / 1e9 / sw.Elapsed.TotalSeconds;
+
+            Console.WriteLine($"KIND={kind} K={K} N={N} wbytes={wBytes} iters={iters} " +
+                              $"chunks={(chunks == 0 ? "auto" : chunks.ToString())} cores={Environment.ProcessorCount}");
+            Console.WriteLine($"  wide {wideGmac:F3} GMAC/s   ({(wideGmac / Math.Max(fmaGmac, 1e-9)):F2}x FMA)");
+            Console.WriteLine($"  fma  {fmaGmac:F3} GMAC/s");
+        }
+    }
+    finally
+    {
+        if (q6) Q6KWideWeights.ParallelChunkOverride = oldChunks;
+        else Q4KWideWeights.ParallelChunkOverride = oldChunks;
+    }
+    return 0;
+}
+
+// widebytebench [q4_0|q2_k|q4_k] [K=2048] [N=4864] [iters=2000] [chunks=1] [nopair]
+//
+// Exercises the generic WideByteWeights kernel. The pair flag chooses the
+// two-group microkernel or the original single-group body; q4_k compares the
+// opt-in byte repack with the packed Q4_K kernel.
+static unsafe int RunWideByteBench(string[] args)
+{
+    string name = (args.Length > 1 ? args[1] : "q4_0").ToLowerInvariant();
+    bool q2 = name == "q2_k";
+    bool q4k = name == "q4_k";
+    if (!q2 && !q4k && name != "q4_0")
+    {
+        Console.Error.WriteLine("widebytebench dtype must be q4_0, q2_k or q4_k");
+        return 2;
+    }
+
+    QuantDType dtype = q2 ? QuantDType.Q2_K : q4k ? QuantDType.Q4_K : QuantDType.Q4_0;
+    int K = args.Length > 2 && int.TryParse(args[2], out int kv) ? kv : 2048;
+    int N = args.Length > 3 && int.TryParse(args[3], out int nv) ? nv : 4864;
+    int iters = args.Length > 4 && int.TryParse(args[4], out int iv) ? iv : 2000;
+    int chunks = args.Length > 5 && int.TryParse(args[5], out int cv) ? cv : 1;
+    bool noPair = args.Length > 6 &&
+        args[6].Equals("nopair", StringComparison.OrdinalIgnoreCase);
+    int blockSize = q2 || q4k ? 256 : 32;
+    int blockBytes = q2 ? 84 : q4k ? 144 : 18;
+
+    if (K <= 0 || K % blockSize != 0 || N < 8 || iters <= 0 || chunks < 0)
+    {
+        Console.Error.WriteLine(
+            $"widebytebench needs K>0 (multiple of {blockSize}), N>=8, iters>0, chunks>=0");
+        return 2;
+    }
+
+    long wBytes = (long)N * (K / blockSize) * blockBytes;
+    if (wBytes > Array.MaxLength)
+    {
+        Console.Error.WriteLine("widebytebench weights too large");
+        return 2;
+    }
+
+    byte[] raw = new byte[wBytes];
+    for (long off = 0; off < wBytes; off += blockBytes)
+    {
+        if (q2)
+        {
+            raw[off + 80] = 0x00; raw[off + 81] = 0x3C; // d = 1.0
+            raw[off + 82] = 0x00; raw[off + 83] = 0x00; // dmin = 0
+            for (int i = 0; i < 80; i++) raw[off + i] = (byte)((i * 37) & 0xFF);
+        }
+        else if (q4k)
+        {
+            raw[off] = 0x00; raw[off + 1] = 0x3C;     // d = 1.0
+            raw[off + 2] = 0x00; raw[off + 3] = 0x3C; // dmin = 1.0
+            for (int i = 4; i < 144; i++) raw[off + i] = (byte)((i * 37) & 0xFF);
+        }
+        else
+        {
+            raw[off] = 0x00; raw[off + 1] = 0x3C; // d = 1.0
+            for (int i = 2; i < 18; i++) raw[off + i] = (byte)((i * 37) & 0xFF);
+        }
+    }
+
+    var wide = WideByteWeights.TryCreate(raw, K, N, dtype);
+    if (wide is null)
+    {
+        Console.Error.WriteLine("widebytebench: repack refused the shape");
+        return 2;
+    }
+
+    var input = new float[K];
+    for (int i = 0; i < K; i++) input[i] = (i % 7 - 3) * 0.1f;
+    var output = new float[N];
+
+    int oldChunks = WideByteWeights.ParallelChunkOverride;
+    bool oldPair = WideByteKernels.UsePairKernel;
+    WideByteWeights.ParallelChunkOverride = chunks;
+    WideByteKernels.UsePairKernel = !noPair;
+    try
+    {
+        fixed (float* pIn = input)
+        fixed (float* pOut = output)
+        {
+            for (int i = 0; i < 20; i++) wide.MatMul(pIn, pOut, 1);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            for (int i = 0; i < iters; i++) wide.MatMul(pIn, pOut, 1);
+            sw.Stop();
+            double gmac = (double)iters * K * N / 1e9 / sw.Elapsed.TotalSeconds;
+            Console.WriteLine(
+                $"KIND=widebyte_{name} K={K} N={N} wbytes={wBytes} iters={iters} " +
+                $"chunks={chunks} pair={!noPair} cores={Environment.ProcessorCount}");
+            Console.WriteLine($"  wide {gmac:F3} GMAC/s");
+        }
+    }
+    finally
+    {
+        WideByteWeights.ParallelChunkOverride = oldChunks;
+        WideByteKernels.UsePairKernel = oldPair;
+    }
+    return 0;
 }
 
 // kbench <kind> [K=2048] [N=1408] [iters=50] [fma|avx2|scalar|arm64]

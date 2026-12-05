@@ -7,13 +7,18 @@ using SharpMind.Core.Tensors;
 namespace SharpMind.Model;
 
 /// <param name="projectionWeight">The float weight, read only when <paramref name="rawWeight"/> is null.</param>
-public abstract class LogitOps(Tensor<float>? projectionWeight, byte[]? rawWeight)
+public abstract class LogitOps(Tensor<float>? projectionWeight, byte[]? rawWeight) : IDisposable
 {
     private const string QKernels = $"{nameof(SharpMind)}.{nameof(Core)}.{nameof(SharpMind.Core.Quantization)}.{nameof(QuantizationKernels)}";
 
     protected readonly Tensor<float>? ProjectionWeight = projectionWeight;
     protected readonly byte[]? RawWeight = rawWeight;
     private readonly Q8_0WideWeights.Cache _wide = new();
+    private readonly Q4KWideWeights.Cache _wideQ4K = new();
+    private readonly Q6KWideWeights.Cache _wideQ6K = new();
+    private WideByteWeights? _wideByte;
+    private bool _wideByteTried;
+    private bool _disposed;
 
     /// <summary>Set by <see cref="LogitOpsFactory"/> when the selected kernel is the parallel FMA Q8_0 one.</summary>
     public bool WideAllowed { get; internal set; }
@@ -304,20 +309,56 @@ public abstract class LogitOps(Tensor<float>? projectionWeight, byte[]? rawWeigh
                 {
                     fixed (float* pInput = input.Data)
                     {
-                        if (WideAllowed && Q8_0WideWeights.Enabled && RawWeight != null &&
-                            _wide.Get(RawWeight, K, N) is { } wide &&
-                            wide.InFeatures == K && wide.OutFeatures == N)
+                        bool projected = false;
+                        bool q4kByte = RawDtype is QuantDType.Q4_K or QuantDType.Q4_K_S or
+                                QuantDType.Q4_K_M &&
+                            WideByteWeights.Allowed(RawDtype!.Value);
+                        if (WideAllowed && RawWeight != null)
                         {
-                            wide.MatMul(pInput, pOutput, M);
+                            if (RawDtype is QuantDType.Q8_0 && Q8_0WideWeights.Enabled &&
+                                _wide.Get(RawWeight, K, N) is { } wide &&
+                                wide.InFeatures == K && wide.OutFeatures == N)
+                            {
+                                wide.MatMul(pInput, pOutput, M);
+                                projected = true;
+                            }
+                            else if (q4kByte &&
+                                     TryWideByte(pInput, pOutput, M, K, N, RawDtype!.Value))
+                            {
+                                projected = true;
+                            }
+                            else if (RawDtype is QuantDType.Q4_K or QuantDType.Q4_K_S or QuantDType.Q4_K_M &&
+                                     Q4KWideWeights.Enabled &&
+                                     _wideQ4K.Get(RawWeight, K, N) is { } wide4 &&
+                                     wide4.InFeatures == K && wide4.OutFeatures == N)
+                            {
+                                wide4.MatMul(pInput, pOutput, M);
+                                projected = true;
+                            }
+                            else if (RawDtype is QuantDType.Q6_K or QuantDType.Q6_K_S &&
+                                     Q6KWideWeights.Enabled &&
+                                     _wideQ6K.Get(RawWeight, K, N) is { } wide6 &&
+                                     wide6.InFeatures == K && wide6.OutFeatures == N)
+                            {
+                                wide6.MatMul(pInput, pOutput, M);
+                                projected = true;
+                            }
+                            else if (RawDtype is { } byteDtype &&
+                                     WideByteWeights.Allowed(byteDtype) &&
+                                     TryWideByte(pInput, pOutput, M, K, N, byteDtype))
+                            {
+                                projected = true;
+                            }
                         }
-                        else if (RawWeight != null)
+
+                        if (!projected && RawWeight != null)
                         {
                             fixed (byte* pRaw = RawWeight)
                             {
                                 ProjectFn(pInput, pRaw, pOutput, M, K, N);
                             }
                         }
-                        else
+                        else if (!projected)
                         {
                             ProjectFn(pInput, (byte*)ProjectionWeight!.DataPtr, pOutput, M, K, N);
                         }
@@ -332,5 +373,77 @@ public abstract class LogitOps(Tensor<float>? projectionWeight, byte[]? rawWeigh
 
         DecodeProfiler.Mark(DecodeStage.LmHead, tLmHead);
         return result;
+    }
+
+    private unsafe bool TryWideByte(float* input, float* output, int M, int K, int N,
+        QuantDType dtype)
+    {
+        if (RawWeight is null) return false;
+        if (!_wideByteTried)
+        {
+            _wideByte = WideByteWeights.TryCreate(RawWeight, K, N, dtype);
+            _wideByteTried = true;
+        }
+
+        if (_wideByte is not { } wide) return false;
+        wide.MatMul(input, output, M);
+        return true;
+    }
+
+    /// <summary>Builds the head's wide repack before the first token.</summary>
+    internal void PrebuildWide(int K, int N)
+    {
+        if (!WideAllowed || RawWeight is null || RawDtype is not { } dtype) return;
+
+        if (dtype == QuantDType.Q8_0 && Q8_0WideWeights.Enabled)
+        {
+            _wide.Get(RawWeight, K, N);
+            return;
+        }
+
+        if (dtype is QuantDType.Q4_K or QuantDType.Q4_K_S or QuantDType.Q4_K_M &&
+            Q4KWideWeights.Enabled)
+        {
+            if (WideByteWeights.Allowed(dtype))
+            {
+                if (_wideByte is null && !_wideByteTried)
+                {
+                    _wideByte = WideByteWeights.TryCreate(RawWeight, K, N, dtype);
+                    _wideByteTried = true;
+                }
+                if (_wideByte is not null) return;
+            }
+            _wideQ4K.Get(RawWeight, K, N);
+            return;
+        }
+
+        if (dtype is QuantDType.Q6_K or QuantDType.Q6_K_S &&
+            Q6KWideWeights.Enabled)
+        {
+            _wideQ6K.Get(RawWeight, K, N);
+            return;
+        }
+
+        if (WideByteWeights.Allowed(dtype) && _wideByte is null && !_wideByteTried)
+        {
+            _wideByte = WideByteWeights.TryCreate(RawWeight, K, N, dtype);
+            _wideByteTried = true;
+        }
+    }
+
+    /// <summary>
+    /// Releases the wide copies the head cached and returns their bytes to the
+    /// process-wide repack budget. The raw/float weights are borrowed, not owned.
+    /// </summary>
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _wideByte?.Dispose();
+        _wideByte = null;
+        _wide.Clear();
+        _wideQ4K.Clear();
+        _wideQ6K.Clear();
+        GC.SuppressFinalize(this);
     }
 }

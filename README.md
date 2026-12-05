@@ -282,7 +282,35 @@ Measured end to end on `Qwen1.5-MoE-A2.7B-Q2_K` — 48 tokens of greedy decoding
 
 `kbench` covers every vec-dot above - `kbench <kind> [K] [N] [iters] [fma|avx2|scalar|arm64]` with the kinds listed in the usage line - so any new kernel can be ranked against this table the same way. (`arm64` selects the NEON kernels where they exist - Q4_K, Q6_K and Q8_0 - and the scalar kernels for every kind that does not have one yet, which is the baseline the next NEON kernel will be compared against.)
 
+**Wide K-quant repacks.** `Q4KWideWeights` groups eight output rows and evaluates each 32-value sub-block as `scale * Σ(v*q) - bias * Σq` against int8 activations, with the 4-bit nibbles left packed. `Q6KWideWeights` uses the same group layout but widens the 6-bit values to bytes during the repack, so a 256-bit load holds four columns of eight rows and each 16-value sub-block is `scale * (Σ(q6*q) - 32*Σq)`.
+
+On a Ryzen 3 2200U (`Qwen3.5-2B-Q4_K_M`, greedy, 32 measured tokens) decode moved **1.24 → 4.23 tok/s**, essentially matching the same model's all-Q8_0 file at **4.32 tok/s** while holding Q4_K's 1.24 GB weights. The isolated kernels measure **0.77 → 2.73 GMAC/s** for Q4_K and **0.98 → 4.04 GMAC/s** for Q6_K (`q4kwidebench` / `q6kwidebench 2048 4864`); the model's Q6_K LM head fell from ~32% of decode to ~8%. The repack grows a Q4_K tensor about 1.11x and a Q6_K tensor about 1.37x (roughly 0.2 GB extra for this 2B), and rows past a full group of eight, or a K that is not a multiple of 256, keep the old kernel.
+
+**The remaining block formats share one wide kernel.** `WideByteWeights` normalises Q4_0, Q4_1, Q5_0, Q5_1, Q5_K, Q2_K, Q3_K, IQ4_NL, IQ4_XS, IQ2_XXS/IQ2_XS/IQ2_S, IQ3_XXS/IQ3_S and MXFP4 into eight-row groups with a float scale/bias per sub-block and signed int8 values. `WideByteOps` is assembled by JigSawDotNet once per mapping (`widebyte16/32_fma` or `_scalar`), so the hot loop has no ISA check, format branch, or sub-block-size branch. The repack runs once at load; formats with a non-linear table are decoded to their grid value during that pass.
+
+`Qwen3-0.6B`, greedy, 32 measured tokens, same prompt:
+
+| Quant | Before | After |
+|---|---:|---:|
+| Q6_K (dedicated kernel) | 10.49 | 10.49 |
+| Q8_0 (dedicated kernel) | 9.37 | 9.37 |
+| Q5_K_M | 2.66 | **9.01** |
+| Q4_0 | 0.70 | **8.63** |
+| Q2_K | 1.82 | **8.47** |
+| Q4_1 | 0.93 | **8.21** |
+| Q3_K_M | 3.42 | **7.2-9.3** |
+| UD-IQ2_XXS | 0.46 | **4.35** |
+| UD-IQ3_XXS | 0.39 | **4.35** |
+
+Q4_K and Q6_K keep their dedicated packed/byte kernels by default. Setting `WideByteWeights.UseForQ4K = true` opts Q4_K/Q4_K_S/Q4_K_M into the generic byte kernel; the byte repack is about 2.0x raw versus the packed ~1.11x, so it is a memory-for-speed trade and the global budget can refuse it, falling back to the packed copy. It is model-dependent: on the 2200U, `Qwen3.5-2B-Q4_K_M` measured ~3.62 tok/s packed vs ~4.3-5.1 tok/s with `bench ... q4kbyte`, while `Qwen3-0.6B-Q4_K_M` (7.96 vs 7.63) and `qwen2.5-3b-instruct-q4_k_m` (3.79 vs 3.79) were neutral. Measure before enabling. The generic byte kernel processes two row groups against one activation block, which measured about **6%** on Q4_0 and **12%** on Q2_K with `widebytebench`; pairing the packed K-quant kernels spilled registers and measured 30-45% slower, so those stay single-group. The byte repack costs about 1.5-2x for the 32-value formats (Q4_0/Q4_1/Q5_0/Q5_1/IQ4_NL) and roughly 2.9-3.8x for Q2_K/Q3_K, less for the IQ formats. Repacked scale/bias metadata is stored as `Half` and widened eight at a time with `QuantizationKernels.WidenHalf8`; for Q4_K/Q6_K that cuts the repack to about 1.11x/1.37x of raw, and Q8_0's repack is now the same size as its raw tensor. Every wide kernel draws from one process-wide budget, `WideRepackBudget.MaxBytes` (4 GB by default), so repacks cannot accumulate past it: a layer whose copy would exceed the remaining budget stays on its old kernel. Raise it when the box has free RAM for raw + repack + KV, or lower it on a smaller machine. After a complete repack (`N` a multiple of eight and a block-aligned `K`) the layer drops its own raw reference and runs from the repacked copy alone. A full-resident `TransformerWeights` still owns the model's raw bytes for reload/reuse unless you set `ReleaseRawAfterRepack = true` before constructing the transformer; then the block drops its raw reference too and the peak becomes the repack instead of raw + repack. That eviction is irreversible (the weights cannot back a second transformer), streaming ignores it, and the LM head/embedding stay raw because GPU and Medusa read them. Tail rows always keep raw.
+
 The same harness is dispatchable on both CI architectures: the manual `Bench` workflow runs it on `ubuntu-latest` (`fma`/`avx2`/`scalar`) and `ubuntu-24.04-arm` (`arm64`/`scalar`) with identical shapes and records the table in the run summary. Hosted runners are different CPUs, so compare ratios within a runner - AVX2 over scalar on x64, NEON over scalar on Arm64 - rather than absolute GMAC/s between them.
+
+`Transformer.PrebuildWideRepacks(progress)` builds every layer's wide repack and the LM head's before the first token, moving the lazy repack cost out of prefill/TTFT. Call it after load; when `ReleaseRawAfterRepack` is set first, the raw copies are released during prebuild. `GgufSmokeProbe stages` measures the remaining first-token latency.
+
+The sampler's top-p filter finds the nucleus threshold with a three-way quickselect instead of sorting the vocabulary, so Chat's `TopK=0, TopP=0.9` path no longer pays an O(V log V) sort per token. Greedy and top-k sampling are unchanged.
+
+On the 4-thread 2200U, chunk sweeps put the wide kernels at 4-8 chunks; the production default is `ProcessorCount * 2`, and `Q8_0WideWeights`/`Q4KWideWeights`/`Q6KWideWeights`/`WideByteWeights.ParallelChunkOverride` remain the per-kernel knobs. `genbench` on `Qwen3.5-2B-Q4_K_M` measured `standard+int8` at 5.05 tok/s versus `standard+MTP` at 1.98, so MTP stays opt-in per model.
 
 ### Decoding strategy
 
@@ -291,8 +319,8 @@ The same harness is dispatchable on both CI architectures: the manual `Bench` wo
 | Generator | tok/s | Note |
 |---|---|---|
 | `Standard` | 25.2 – 29.2 | Baseline |
-| `Speculative` | 28.7 – 30.8 | Roughly +10% here; how much more depends on the draft model and the accept rate |
-| `Medusa` | 6.2 – 6.5 | Heads are randomly initialized until `MedusaHeads.Calibrate` runs, so a round pays for K+1 candidates and usually only accepts its first — see [Decoding strategies](#decoding-strategies) |
+| `Speculative` | 28.7 – 30.8 | Compatibility alias for `StandardGenerator`; real multi-token decoding comes from MTP or prompt lookup |
+| `Medusa` | 6.2 – 6.5 | This run used random heads. Set `CalibrationSamples` and `CalibrationPrompt` on `MedusaGeneratorBuilder` before decoding; see [Decoding strategies](#decoding-strategies) |
 
 The KV-cache strategy moves throughput by less than ±10% here — choose it for memory footprint and concurrent sequences, not speed.
 
@@ -404,12 +432,12 @@ SharpMind ships three interchangeable generators behind a common `IGenerator<T>`
 | Generator | Idea | Where |
 |---|---|---|
 | `StandardGenerator` | Classic one-token-per-forward-pass autoregressive decoding. | `SharpMind.Inference/StandardGenerator.cs` |
-| `SpeculativeGenerator<T>` | A small draft model proposes several tokens ahead; the target model verifies them in a single batched forward pass. | `SharpMind.Inference/SpeculativeGenerator.cs` |
+| `SpeculativeGenerator<T>` | Compatibility alias for `StandardGenerator<T>`, kept so saved profiles and samples keep working. | `SharpMind.Inference/SpeculativeGenerator.cs` |
 | `MedusaGenerator<T>` | K extra "draft heads" attached to one hidden state each predict a token at a future offset; all K+1 candidates are verified in one forward pass — no separate draft model needed. | `SharpMind.Inference/MedusaGenerator.cs` |
 
-**Medusa in more detail**, since it's the more novel of the two: each decoding round, the LM head's own greedy pick becomes `token₀`, and K trained head projections from the *same* hidden state produce `token₁ … token_K`. That draft of length K+1 is run through the model as one batch. Verification then walks the draft left to right — `token₀` is always accepted (it's the model's own choice), and each subsequent token is accepted only if the model's forward pass agrees with the head's guess; the walk stops at the first disagreement. If every token in the draft is accepted, a bonus token is generated for free before the next round starts. On partial acceptance, the KV cache is trimmed back to the last accepted position so generation is bit-for-bit identical to plain greedy decoding — Medusa can only change throughput, never correctness. In the ideal case, with K=3 well-calibrated heads, this gives up to a ~2.5× reduction in forward passes per token; today the heads are randomly initialized and need `MedusaHeads.Calibrate` to be run before that speedup materializes.
+**Medusa in more detail**, since it's the more novel of the two: each decoding round, the LM head's own greedy pick becomes `token₀`, and K trained head projections from the *same* hidden state produce `token₁ … token_K`. That draft of length K+1 is run through the model as one batch. Verification then walks the draft left to right — `token₀` is always accepted (it's the model's own choice), and each subsequent token is accepted only if the model's forward pass agrees with the head's guess; the walk stops at the first disagreement. If every token in the draft is accepted, a bonus token is generated for free before the next round starts. On partial acceptance, the KV cache is trimmed back to the last accepted position so generation is bit-for-bit identical to plain greedy decoding — Medusa can only change throughput, never correctness. In the ideal case, with K=3 well-calibrated heads, this gives up to a ~2.5× reduction in forward passes per token. Heads start random; set `MedusaGeneratorBuilder.CalibrationSamples` (and optionally `CalibrationPrompt`) to train them on the model's own greedy continuation before decoding. `MedusaGeneratorBuilder.LastCalibration` and `MedusaGenerator.Calibration` return the calibration loss, and `MedusaGenerator.Stats` reports draft acceptance and forwards per token. Calibration accepts a `CancellationToken` and `IProgress<MedusaCalibrationProgress>` through the builder. Set `MedusaHeadsPath` to persist the trained heads in a sidecar file: the next builder loads them instead of retraining, and `LastHeadLoad` says whether they were loaded or calibrated.
 
-Speculative decoding follows the more familiar draft-and-verify pattern with an independent draft model, defaulting to 4 draft tokens per round, and shares the same accept/rollback discipline over the KV cache.
+Multi-token drafting lives in `StandardGenerator`: set `GenerationConfig.MtpDraft` to use the model's MTP (NextN) head, or `PromptLookupDraft` to copy candidate continuations from the prompt. Both verify a whole draft in one forward and keep the output identical to plain greedy decoding. `SpeculativeGenerator` delegates to the same implementation; it is a compatibility name, not a separate algorithm.
 
 ### KV-cache strategies
 

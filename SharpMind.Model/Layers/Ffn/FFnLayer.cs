@@ -32,6 +32,10 @@ public abstract class FfnLayer : IDisposable
     public readonly LinearLayer? WGated; // [HiddenDim, 2*FfnDim] — fused gate+up
     public readonly LinearLayer? WDown;  // [HiddenDim, FfnDim]
 
+    // Latent MoE bottleneck (ZONOS3): hidden -> latent -> experts -> latent -> hidden
+    public readonly LinearLayer? LatentDown;
+    public readonly LinearLayer? LatentUp;
+
     /// <summary>Activation ops the FFN was assembled with — for recording forward passes.</summary>
     public ActivationOps Activation => Acts;
 
@@ -96,6 +100,19 @@ public abstract class FfnLayer : IDisposable
     public bool SetRawWeight(string name, byte[] rawData, QuantDType _)
     {
         if (name.Contains("bias", StringComparison.OrdinalIgnoreCase)) return false;
+
+        if (LatentDown is not null &&
+            name.Contains("ffn_latent_down", StringComparison.OrdinalIgnoreCase))
+        {
+            LatentDown.SetRawWeight(rawData);
+            return true;
+        }
+        if (LatentUp is not null &&
+            name.Contains("ffn_latent_up", StringComparison.OrdinalIgnoreCase))
+        {
+            LatentUp.SetRawWeight(rawData);
+            return true;
+        }
 
         // MoE expert tensors: blk.{L}.ffn_gate.exps.{E}.weight or fused per-expert names
         bool isExpertName = ExpertGate is not null && (
@@ -176,6 +193,8 @@ public abstract class FfnLayer : IDisposable
         Config = config;
         Acts = acts;
         _qOps = qOps;
+        LatentDown = null;
+        LatentUp = null;
 
         switch (kind)
         {
@@ -211,16 +230,30 @@ public abstract class FfnLayer : IDisposable
                 // Routed experts can be narrower than the block FFN (Qwen1.5-MoE:
                 // experts 1408 wide, shared expert / FfnDim 5632).
                 int expertFfn = config.ResolvedExpertFfnDim;
+                int expertInput = config.ExpertInputDim;
+                if (config.MoeLatentSize > 0)
+                {
+                    LatentDown = LinearLayerFactory.Create("ffn_latent_down",
+                        config.HiddenDim, config.MoeLatentSize, false,
+                        weights?.WLatentDown, null,
+                        DtypeFromMeta(weights, "RawWLatentDown",
+                            weights?.QuantDtypeWLatentDown ?? QuantDType.F32), mapping);
+                    LatentUp = LinearLayerFactory.Create("ffn_latent_up",
+                        config.MoeLatentSize, config.HiddenDim, false,
+                        weights?.WLatentUp, null,
+                        DtypeFromMeta(weights, "RawWLatentUp",
+                            weights?.QuantDtypeWLatentUp ?? QuantDType.F32), mapping);
+                }
                 ExpertGate = [.. Enumerable.Range(0, config.NumExperts).Select(i =>
-                    LinearLayerFactory.Create($"expert_{i}_gate_proj", config.HiddenDim, expertFfn, true,
+                    LinearLayerFactory.Create($"expert_{i}_gate_proj", expertInput, expertFfn, true,
                         null, null,
                         DtypeFromMeta(weights, $"RawWgateExp_{i}", weights?.QuantDtypeWgateExp?.GetValueOrDefault(i) ?? QuantDType.F32), mapping))];
                 ExpertUp = [.. Enumerable.Range(0, config.NumExperts).Select(i =>
-                    LinearLayerFactory.Create($"expert_{i}_up_proj", config.HiddenDim, expertFfn, true,
+                    LinearLayerFactory.Create($"expert_{i}_up_proj", expertInput, expertFfn, true,
                         null, null,
                         DtypeFromMeta(weights, $"RawWupExp_{i}", weights?.QuantDtypeWupExp?.GetValueOrDefault(i) ?? QuantDType.F32), mapping))];
                 ExpertDown = [.. Enumerable.Range(0, config.NumExperts).Select(i =>
-                    LinearLayerFactory.Create($"expert_{i}_down_proj", expertFfn, config.HiddenDim, true,
+                    LinearLayerFactory.Create($"expert_{i}_down_proj", expertFfn, expertInput, true,
                         null, null,
                         DtypeFromMeta(weights, $"RawWdownExp_{i}", weights?.QuantDtypeWdownExp?.GetValueOrDefault(i) ?? QuantDType.F32), mapping))];
 
@@ -300,7 +333,9 @@ public abstract class FfnLayer : IDisposable
             if (weights.Wf2 != null) W2.ReplaceWeights(weights.Wf2, weights.Wf2Bias);
             else if (weights.Wf2Bias != null) W2.LoadBias(weights.Wf2Bias.Data);
             W1.SetRawWeight(weights.RawWup);
+            W1.RawReleaseCallback = weights.ReleaseRawSource;
             W2.SetRawWeight(weights.RawWf2);
+            W2.RawReleaseCallback = weights.ReleaseRawSource;
         }
         else if (WGated is not null && WDown is not null)
         {
@@ -312,24 +347,35 @@ public abstract class FfnLayer : IDisposable
                 Buffer.BlockCopy(weights.RawWgate, 0, fused, 0, weights.RawWgate.Length);
                 Buffer.BlockCopy(weights.RawWup, 0, fused, weights.RawWgate.Length, weights.RawWup.Length);
                 WGated.SetRawWeight(fused);
+                // The fused copy is layer-owned, so the block must drop the two
+                // source tensors when the layer's complete repack retires them.
+                WGated.RawReleaseCallback = _ =>
+                {
+                    if (weights.RawWgate is { } gate) weights.ReleaseRawSource(gate);
+                    if (weights.RawWup is { } up) weights.ReleaseRawSource(up);
+                };
             }
             else if (weights.RawWup != null)
             {
                 WGated.SetRawWeight(weights.RawWup);
+                WGated.RawReleaseCallback = weights.ReleaseRawSource;
             }
             else if (weights.RawWgate != null)
             {
                 // Fused gate+up stored under the gate name (e.g. "ffn_gate_up"):
                 // RawWgate already holds the full [HiddenDim, 2*FfnDim] tensor.
                 WGated.SetRawWeight(weights.RawWgate);
+                WGated.RawReleaseCallback = weights.ReleaseRawSource;
             }
             else
             {
                 WGated.SetRawWeight(null);
+                WGated.RawReleaseCallback = null;
             }
             if (weights.Wf2 != null) WDown.ReplaceWeights(weights.Wf2, weights.Wf2Bias);
             else if (weights.Wf2Bias != null) WDown.LoadBias(weights.Wf2Bias.Data);
             WDown.SetRawWeight(weights.RawWf2);
+            WDown.RawReleaseCallback = weights.ReleaseRawSource;
         }
         else if (Router is not null && ExpertGate is not null)
         {
@@ -339,9 +385,23 @@ public abstract class FfnLayer : IDisposable
             if (weights.WRouter is not null)
                 Router.ReplaceWeights(weights.WRouter, weights.WRouterBias);
             Router.SetRawWeight(weights.RawRouter);
+            Router.RawReleaseCallback = weights.ReleaseRawSource;
+            if (LatentDown is not null)
+            {
+                LatentDown.SetRawWeight(weights.RawWLatentDown);
+                LatentDown.RawReleaseCallback = weights.ReleaseRawSource;
+            }
+            if (LatentUp is not null)
+            {
+                LatentUp.SetRawWeight(weights.RawWLatentUp);
+                LatentUp.RawReleaseCallback = weights.ReleaseRawSource;
+            }
 
             for (int expIdx = 0; expIdx < ExpertGate.Length; expIdx++)
             {
+                ExpertGate[expIdx].RawReleaseCallback = weights.ReleaseRawSource;
+                ExpertUp![expIdx].RawReleaseCallback = weights.ReleaseRawSource;
+                ExpertDown![expIdx].RawReleaseCallback = weights.ReleaseRawSource;
                 if (weights.WgateExp is not null && weights.WgateExp.TryGetValue(expIdx, out var gateW))
                 {
                     Tensor<float>? gateB = weights.WgateExpBias is not null && weights.WgateExpBias.TryGetValue(expIdx, out var gb) ? gb : null;
@@ -387,12 +447,15 @@ public abstract class FfnLayer : IDisposable
 
         if (weights.WSharedGate is not null) SharedGate.ReplaceWeights(weights.WSharedGate, weights.WSharedGateBias);
         SharedGate.SetRawWeight(weights.RawWSharedGate);
+        SharedGate.RawReleaseCallback = weights.ReleaseRawSource;
 
         if (weights.WSharedUp is not null) SharedUp.ReplaceWeights(weights.WSharedUp, weights.WSharedUpBias);
         SharedUp.SetRawWeight(weights.RawWSharedUp);
+        SharedUp.RawReleaseCallback = weights.ReleaseRawSource;
 
         if (weights.WSharedDown is not null) SharedDown.ReplaceWeights(weights.WSharedDown, weights.WSharedDownBias);
         SharedDown.SetRawWeight(weights.RawWSharedDown);
+        SharedDown.RawReleaseCallback = weights.ReleaseRawSource;
 
         if (SharedGateInp is not null && weights.SharedGateInp is not null)
             SharedGateInp.ReplaceWeights(weights.SharedGateInp, null);
@@ -431,6 +494,7 @@ public abstract class FfnLayer : IDisposable
     {
         Suppress(W1); Suppress(W2); Suppress(WGated); Suppress(WDown);
         Suppress(Router); Suppress(SharedGate); Suppress(SharedUp); Suppress(SharedDown); Suppress(SharedGateInp);
+        Suppress(LatentDown); Suppress(LatentUp);
         if (ExpertGate is not null) foreach (var l in ExpertGate) Suppress(l);
         if (ExpertUp is not null) foreach (var l in ExpertUp) Suppress(l);
         if (ExpertDown is not null) foreach (var l in ExpertDown) Suppress(l);
@@ -440,6 +504,21 @@ public abstract class FfnLayer : IDisposable
     {
         if (layer is InferenceLinearLayer inference) inference.SuppressWide();
     }
+
+    /// <summary>Builds every lazy wide repack ahead of the first forward. Mirrors
+    /// <see cref="SuppressWide"/>' enumeration.</summary>
+    internal void PrebuildWide()
+    {
+        Prebuild(W1); Prebuild(W2); Prebuild(WGated); Prebuild(WDown);
+        Prebuild(Router); Prebuild(SharedGate); Prebuild(SharedUp); Prebuild(SharedDown);
+        Prebuild(SharedGateInp);
+        Prebuild(LatentDown); Prebuild(LatentUp);
+        if (ExpertGate is not null) foreach (var l in ExpertGate) Prebuild(l);
+        if (ExpertUp is not null) foreach (var l in ExpertUp) Prebuild(l);
+        if (ExpertDown is not null) foreach (var l in ExpertDown) Prebuild(l);
+    }
+
+    private static void Prebuild(LinearLayer? layer) => layer?.PrebuildWide();
 
     public void FreeFloatWeights()
     {
@@ -454,6 +533,8 @@ public abstract class FfnLayer : IDisposable
             WDown.FreeFloatWeight();
         }
         Router?.FreeFloatWeight();
+        LatentDown?.FreeFloatWeight();
+        LatentUp?.FreeFloatWeight();
         SharedGate?.FreeFloatWeight();
         SharedUp?.FreeFloatWeight();
         SharedDown?.FreeFloatWeight();
@@ -480,6 +561,8 @@ public abstract class FfnLayer : IDisposable
             W1?.Dispose(); W2?.Dispose();
             WGated?.Dispose(); WDown?.Dispose();
             Router?.Dispose();
+            LatentDown?.Dispose();
+            LatentUp?.Dispose();
             SharedGate?.Dispose();
             SharedUp?.Dispose();
             SharedDown?.Dispose();
