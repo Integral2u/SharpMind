@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.1.3.1] - 2026-12-05
+
+### Fixed
+
+- **Speech and vision status in the package README** - the README now records
+  that ZONOS3-Mini TTS (44.1 kHz, ZAC codec) and LFM3-Audio ASR/TTS (24 kHz,
+  LiquidCodec) are supported, and that LFM3-VL supplies vision input. The
+  previous matrix still said speech and vision were not wired up, which made
+  the published packages look as though ZONOS3 was absent. No runtime code
+  changed; this patch republishes the NuGet packages with the corrected README.
+
 ## [1.1.3.0] - 2026-12-05
 
 ### Added
@@ -1008,7 +1019,8 @@ Initial release of SharpMind.
 - **Documentation and getting-started guides** — quick-start, compatibility matrix, and deep dives.
 - **JigSaw kernel dispatch** — pluggable hardware-specific kernel variants selected at runtime without `if`/`switch` ladders.
 
-[Unreleased]: https://github.com/Integral2u/SharpMind/compare/v1.1.3.0...HEAD
+[Unreleased]: https://github.com/Integral2u/SharpMind/compare/v1.1.3.1...HEAD
+[1.1.3.1]: https://github.com/Integral2u/SharpMind/compare/v1.1.3.0...v1.1.3.1
 [1.1.3.0]: https://github.com/Integral2u/SharpMind/compare/v1.1.2.0...v1.1.3.0
 [1.0.9.0]: https://github.com/Integral2u/SharpMind/releases/tag/v1.0.9.0
 [1.0.5.0]: https://github.com/Integral2u/SharpMind/releases/tag/v1.0.5.0
