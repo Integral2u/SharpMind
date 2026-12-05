@@ -188,7 +188,14 @@ public sealed class WideByteWeightsTests
 
         var layer = (InferenceLinearLayer)LinearLayerFactory.Create(
             "q4", k, n, false, null, null, QuantDType.Q4_0, mapping);
-        Assert.True(layer.WideAllowed);
+
+        // The wide stand-ins are selected for x86 FMA mappings. Arm64 and lower
+        // tiers keep their native kernel, so assert the platform's selection and
+        // then force the flag to exercise the platform-neutral byte repack.
+        bool x86Fma = System.Runtime.Intrinsics.X86.Fma.IsSupported;
+        Assert.Equal(x86Fma, layer.WideAllowed);
+        layer.WideAllowed = true;
+
         layer.SetRawWeight(raw);
         using var inputTensor = new Tensor<float>(1, k);
         input.CopyTo(inputTensor.Data);
@@ -201,7 +208,8 @@ public sealed class WideByteWeightsTests
         layer.Dispose();
 
         var ops = LogitOpsFactory.Create(null, raw, QuantDType.Q4_0, mapping);
-        Assert.True(ops.WideAllowed);
+        Assert.Equal(x86Fma, ops.WideAllowed);
+        ops.WideAllowed = true;
         using var projected = ops.Project(inputTensor, 1, k, n);
 
         var wide = WideByteWeights.TryCreate(raw, k, n, QuantDType.Q4_0)!;
