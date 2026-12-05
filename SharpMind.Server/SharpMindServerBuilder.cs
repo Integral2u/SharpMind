@@ -1,4 +1,6 @@
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using SharpMind.Server.Features;
 
 namespace SharpMind.Server;
 
@@ -149,6 +151,10 @@ public static class SharpMindServerExtensions
         services.AddSingleton<BatchService>();
         services.AddSingleton(_ => new PrefixCache(options.PrefixCacheMB * 1024L * 1024L));
         services.AddSingleton<SessionFactory>();
+        // Hosted-inference availability contract. The null implementation keeps
+        // every feature unavailable without throwing until a real scheduler is
+        // registered; Studio can poll from day one. TryAdd lets a host override.
+        services.TryAddSingleton<IFeatureService, NullFeatureService>();
         // Batched chat bounds itself by the batcher's row count, so the admission
         // gate must be wide enough to let a full batch in at once. With chat
         // batching off this is the old per-request concurrency cap.

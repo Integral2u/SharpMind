@@ -9,6 +9,7 @@ using SharpMind.Inference;
 using SharpMind.Inference.Chat;
 using SharpMind.Inference.Grammar;
 using SharpMind.Server.Protocol;
+using SharpMind.Server.Features;
 
 namespace SharpMind.Server;
 
@@ -208,6 +209,7 @@ public sealed class SharpMindService : IAsyncDisposable
         var prefixCache = app.Services.GetRequiredService<PrefixCache>();
         var modelLeases = app.Services.GetRequiredService<ModelLeaseService>();
         var batchService = app.Services.GetRequiredService<BatchService>();
+        var featureService = app.Services.GetRequiredService<IFeatureService>();
 
         // Capacity is part of health: a server that is queueing is up, but a
         // caller deciding whether to send work wants to know.
@@ -240,6 +242,23 @@ public sealed class SharpMindService : IAsyncDisposable
                 },
             });
         });
+
+        // Hosted-inference availability. Studio polls these at startup and keeps
+        // its current configuration when nothing is available. Every response is
+        // a typed status (200/202); unknown features are reported, not thrown.
+        app.MapGet("/v1/features/{feature}", async (string feature, string? userId, CancellationToken ct) =>
+            Results.Ok(await featureService.GetStatusAsync(feature, userId, ct)));
+
+        app.MapGet("/v1/entitlements", async (string? userId, CancellationToken ct) =>
+            Results.Ok(await featureService.GetEntitlementsAsync(userId, ct)));
+
+        // Idempotent warm-up. 202 signals "accepted; poll for state"; the body
+        // carries the current state and ETA so a caller can render it directly.
+        app.MapPost("/v1/features/{feature}/ensure", async (string feature, string? userId, CancellationToken ct) =>
+            Results.Json(await featureService.EnsureAsync(feature, userId, ct), statusCode: 202));
+
+        app.MapGet("/v1/usage", async (string? userId, CancellationToken ct) =>
+            Results.Ok(await featureService.GetUsageAsync(userId, ct)));
 
         // Operational extension (not part of the OpenAI spec). Schedules a
         // graceful stop after the response is written, so in-flight requests
