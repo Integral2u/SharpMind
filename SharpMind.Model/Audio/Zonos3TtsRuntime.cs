@@ -44,6 +44,7 @@ public sealed class Zonos3TtsRuntime : ITtsRuntime
     private readonly ZacCodecDecoder _codec;
     private readonly Dictionary<string, float[]> _voices;
     private readonly bool _ownsModel;
+    private IReadOnlyList<Zonos3VoiceInfo>? _voiceInfo;
     private bool _disposed;
 
     public Zonos3TtsRuntime(
@@ -121,6 +122,37 @@ public sealed class Zonos3TtsRuntime : ITtsRuntime
 
     /// <summary>Predefined voice names carried by the projector.</summary>
     public IReadOnlyCollection<string> Voices => _voices.Keys;
+
+    /// <summary>Parsed metadata for every predefined voice, default voice first.</summary>
+    public IReadOnlyList<Zonos3VoiceInfo> VoiceInfo =>
+        _voiceInfo ??= _voices.Keys
+            .OrderBy(name => name == DefaultVoice ? 0 : 1)
+            .ThenBy(name => name, StringComparer.Ordinal)
+            .Select(Zonos3VoiceInfo.Parse)
+            .ToArray();
+
+    /// <summary>Metadata for the currently selected <see cref="Voice"/>, or null when it is not in the projector.</summary>
+    public Zonos3VoiceInfo? CurrentVoiceInfo =>
+        _voices.ContainsKey(Voice) ? Zonos3VoiceInfo.Parse(Voice) : null;
+
+    /// <summary>True when the projector carries a predefined voice with this exact name.</summary>
+    public bool HasVoice(string name)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        return _voices.ContainsKey(name);
+    }
+
+    /// <summary>Selects <paramref name="name"/> when the projector carries it.</summary>
+    public bool TrySetVoice(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name) || !_voices.ContainsKey(name)) return false;
+        Voice = name;
+        return true;
+    }
+
+    /// <summary>Parsed metadata for the predefined voices in a ZONOS3 projector, default voice first.</summary>
+    public static IReadOnlyList<Zonos3VoiceInfo> ListVoiceInfo(string projectorPath) =>
+        ListVoices(projectorPath).Select(Zonos3VoiceInfo.Parse).ToArray();
 
     /// <summary>
     /// Lists the predefined voices in a ZONOS3 projector, default voice first. Reads only

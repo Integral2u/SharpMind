@@ -13,6 +13,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   16 kHz. It mirrors the existing `ITtsRuntime` surface so a host can hold
   either speech direction behind one field.
 
+- **ZONOS3 voice metadata** - `Zonos3VoiceInfo` parses the projector's
+  predefined voice keys into name, language, variant, gender and index, and
+  `Zonos3TtsRuntime.ListVoiceInfo` / `VoiceInfo` expose them without loading
+  weights. `HasVoice` and `TrySetVoice` let a host validate a selection before
+  synthesis.
+
 ## [1.1.3.0] - 2026-12-05
 
 ### Added
