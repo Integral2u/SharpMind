@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Common ASR runtime surface** - `IAsrRuntime` gives hosts one transcript
+  contract for native speech-to-text, and `Lfm3AudioRuntime` implements it at
+  16 kHz. It mirrors the existing `ITtsRuntime` surface so a host can hold
+  either speech direction behind one field.
+
 ## [1.1.3.0] - 2026-12-05
 
 ### Added

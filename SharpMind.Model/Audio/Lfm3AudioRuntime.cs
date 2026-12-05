@@ -15,8 +15,11 @@ namespace SharpMind.Model.Audio;
 /// in its host and disposes it separately. It does own the projector reader and
 /// the speech encoder.
 /// </summary>
-public sealed class Lfm3AudioRuntime : IDisposable
+public sealed class Lfm3AudioRuntime : IAsrRuntime
 {
+    /// <summary>Sample rate expected by <see cref="Transcribe"/>.</summary>
+    public const int InputSampleRate = 16_000;
+
     private const int DefaultAudioTokenId = 125031;
 
     private readonly Transformer _model;
@@ -61,6 +64,8 @@ public sealed class Lfm3AudioRuntime : IDisposable
 
     /// <summary>Seconds of overlap between transcription windows.</summary>
     public int OverlapSeconds { get; init; } = 2;
+
+    int IAsrRuntime.SampleRate => InputSampleRate;
 
     /// <summary>True when the projector exposes the LFM3-Audio encoder tensors.</summary>
     public static bool IsAudioProjector(string path)
@@ -120,7 +125,7 @@ public sealed class Lfm3AudioRuntime : IDisposable
         int maxNewTokens = 256,
         CancellationToken cancellationToken = default)
     {
-        float[] samples = WavFile.ReadMono(path, 16000);
+        float[] samples = WavFile.ReadMono(path, InputSampleRate);
         return Transcribe(samples, language, maxNewTokens, cancellationToken);
     }
 
@@ -132,7 +137,7 @@ public sealed class Lfm3AudioRuntime : IDisposable
         CancellationToken cancellationToken = default)
     {
         using var stream = new MemoryStream(wav.ToArray(), writable: false);
-        float[] samples = WavFile.ReadMono(stream, 16000);
+        float[] samples = WavFile.ReadMono(stream, InputSampleRate);
         return Transcribe(samples, language, maxNewTokens, cancellationToken);
     }
 
@@ -149,7 +154,7 @@ public sealed class Lfm3AudioRuntime : IDisposable
         if (OverlapSeconds < 0 || OverlapSeconds >= ChunkSeconds)
             throw new InvalidOperationException("OverlapSeconds must be between 0 and ChunkSeconds.");
 
-        const int rate = 16_000;
+        const int rate = InputSampleRate;
         int window = ChunkSeconds * rate;
         if (samples.Length <= window)
             return TranscribeWindow(samples, language, maxNewTokens, cancellationToken);
