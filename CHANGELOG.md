@@ -8,6 +8,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Nemotron ASR (cache-aware FastConformer-RNNT)** - `NemotronAsrRuntime`
+  implements `IAsrRuntime` for NVIDIA's `asr` GGUF checkpoints in managed code:
+  the checkpoint's own 128-bin mel filterbank with NeMo's `log(x + 2^-24)`
+  scaling and pre-emphasis, the causal 8x conv pre-encode, 24 conformer blocks
+  with relative-position chunked-limited attention using the `[left, right]`
+  context stored in the file (`[56, 3]`), the 2-layer LSTM RNNT predictor, the
+  640-wide joint network and the 128-way language prompt MLP. Greedy RNNT
+  decoding returns the transcript directly, with no external runtime or
+  projector. `NemotronAsrConfig`, `NemotronMel` and `NemotronMelOptions` expose
+  the metadata and frontend to hosts and tests, and
+  `GgufSmokeProbe nemotron-asr <model> <wav>[,<seconds>]` transcribes one or
+  more clips against a single load. Linear and LayerNorm are SIMD-vectorised and
+  fanned out across cores; verified end to end with "Hello World." and "Hello
+  from the new text to speech runtime." on the 0.6B Q8_0 checkpoint (5 s of
+  audio in ~8 s, ~2.4 GB resident).
+
 - **Common ASR runtime surface** - `IAsrRuntime` gives hosts one transcript
   contract for native speech-to-text, and `Lfm3AudioRuntime` implements it at
   16 kHz. It mirrors the existing `ITtsRuntime` surface so a host can hold

@@ -27,6 +27,7 @@ using System.Text.Json.Nodes;
 //   dotnet run --project tools/GgufSmokeProbe -- widebytebench [q4_0|q2_k] [K=2048] [N=4864] [iters=2000] [chunks=1] [nopair]
 //   dotnet run --project tools/GgufSmokeProbe -- stages <file> ["prompt"] [warmup=16] [measure=48] [full] [resident] [serialmm] [window N]
 //   dotnet run --project tools/GgufSmokeProbe -- ttft <file> ["prompt"] [prebuild] [streaming] [resident] [serialmm]
+//   dotnet run --project tools/GgufSmokeProbe -- nemotron-asr <model.gguf> <wav>[,<seconds>] [...] [lang=xx] [maxtokens=N]
 //   dotnet run --project tools/GgufSmokeProbe -- bind <file>
 //   dotnet run --project tools/GgufSmokeProbe -- cmp  <fileA> <fileB> <tensor>
 //   dotnet run --project tools/GgufSmokeProbe -- ref  <file> [prompt | @promptfile]
@@ -192,6 +193,9 @@ if (mode == "asr-ablate")
 if (mode == "asr-runtime")
     return await RunAsrRuntimeAsync(path, args);
 
+if (mode == "nemotron-asr")
+    return RunNemotronAsr(path, args);
+
 if (mode == "tts-runtime")
     return await RunTtsRuntimeAsync(path, args);
 
@@ -263,6 +267,62 @@ static async Task<int> RunAsrRuntimeAsync(string backbonePath, string[] args)
     string transcript = runtime.TranscribeWav(wavPath, "English", 32);
     watch.Stop();
     Console.WriteLine($"ASR-RUNTIME ({watch.Elapsed.TotalSeconds:F1}s): {transcript}");
+    return 0;
+}
+
+// `nemotron-asr <model.gguf> <wav>[,<seconds>] [...] [lang=xx] [maxtokens=N]`
+// loads the Nemotron FastConformer-RNNT runtime once and transcribes each WAV,
+// optionally truncating it to the given number of seconds (prefix debugging).
+static int RunNemotronAsr(string modelPath, string[] args)
+{
+    if (args.Length < 3)
+    {
+        Console.Error.WriteLine("usage: nemotron-asr <model.gguf> <wav>[,<seconds>] [...] [lang=xx] [maxtokens=N]");
+        return 2;
+    }
+
+    string language = "en-US";
+    int maxTokens = 256;
+    var specs = new List<(string Path, double Seconds)>();
+    for (int i = 2; i < args.Length; i++)
+    {
+        string a = args[i];
+        if (a.StartsWith("lang=", StringComparison.OrdinalIgnoreCase)) { language = a[5..]; continue; }
+        if (a.StartsWith("maxtokens=", StringComparison.OrdinalIgnoreCase) && int.TryParse(a[11..], out int mt))
+        {
+            maxTokens = mt;
+            continue;
+        }
+
+        string file = a;
+        double seconds = 0;
+        int comma = a.LastIndexOf(',');
+        if (comma > 1 && double.TryParse(a[(comma + 1)..], out double sec))
+        {
+            seconds = sec;
+            file = a[..comma];
+        }
+        specs.Add((Path.GetFullPath(file), seconds));
+    }
+
+    var load = System.Diagnostics.Stopwatch.StartNew();
+    using var runtime = new SharpMind.Model.Asr.NemotronAsrRuntime(modelPath);
+    Console.WriteLine($"NEMOTRON load {load.Elapsed.TotalSeconds:F1}s  d_model={runtime.Config.DModel} " +
+        $"layers={runtime.Config.NumLayers} vocab={runtime.Config.VocabSize} lang={language}");
+
+    foreach (var (wavPath, seconds) in specs)
+    {
+        if (!File.Exists(wavPath)) { Console.Error.WriteLine($"file not found: {wavPath}"); return 1; }
+        float[] pcm = SharpMind.Model.Audio.WavFile.ReadMono(wavPath, runtime.SampleRate);
+        if (seconds > 0 && seconds * runtime.SampleRate < pcm.Length)
+            Array.Resize(ref pcm, (int)(seconds * runtime.SampleRate));
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        string text = runtime.Transcribe(pcm, language, maxTokens);
+        Console.WriteLine(
+            $"NEMOTRON {Path.GetFileName(wavPath)} ({pcm.Length / (double)runtime.SampleRate:F2}s audio, " +
+            $"{sw.Elapsed.TotalSeconds:F1}s compute): {text}");
+    }
     return 0;
 }
 

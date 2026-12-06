@@ -207,7 +207,7 @@ _Tested on: **AMD Ryzen 3 2200U (2C/4T, 2.5GHz base) w/ Radeon Vega Mobile Graph
 
 _* Single-run validations, not part of the two-run set above: the Mixture-of-Experts path is new in 1.0.8.0, and the Qwen3.5/MiniCPM-V text-backbone rows are smoke checks added in 1.0.9.0. It loads and generates without errors, but MoE throughput on a CPU is low — about **0.4 tokens/s of decode** on the machine above, which is 5.6–6.3× faster than the 0.08 tokens/s it managed before the kernel work in this release (see [Performance](#performance)). Every token still runs only its top-4 of 60 experts plus the shared expert, so cost tracks FLOPs rather than resident weight size, and the whole 5.5 GB of expert weights is held in memory for the life of the model (`LoadMode.Full`, the default; see [Streaming model loading](#streaming-model-loading-loadmodestreaming))._
 
-_* LFM3-1.7B was added in 1.1.1.0 as a single-run text smoke check. The tri-hybrid layer map resolves as **13 short-conv / 5 sliding-window / 6 global** blocks and the per-head `attn_gate` is applied. A templated smoke run answers a simple arithmetic prompt coherently (2+2 -> 4); broader quality evaluation is still pending. The LFM3-VL and LFM3-Audio variants have their own `mmproj` runtimes, and ZONOS3-Mini has a native 44.1 kHz TTS runtime; see [Multimodal and speech status](#multimodal-and-speech-status) below. Nemotron `asr` checkpoints use an encoder-decoder audio frontend and are not supported._
+_* LFM3-1.7B was added in 1.1.1.0 as a single-run text smoke check. The tri-hybrid layer map resolves as **13 short-conv / 5 sliding-window / 6 global** blocks and the per-head `attn_gate` is applied. A templated smoke run answers a simple arithmetic prompt coherently (2+2 -> 4); broader quality evaluation is still pending. The LFM3-VL and LFM3-Audio variants have their own `mmproj` runtimes, ZONOS3-Mini has a native 44.1 kHz TTS runtime, and Nemotron `asr` checkpoints run through the native FastConformer-RNNT runtime; see [Multimodal and speech status](#multimodal-and-speech-status) below._
 
 ### Multimodal and speech status
 
@@ -215,7 +215,7 @@ _* LFM3-1.7B was added in 1.1.1.0 as a single-run text smoke check. The tri-hybr
 |---|---|---|
 | Text chat | Yes | LFM3 text backbone loads and a templated smoke run is coherent. |
 | Image input / VL | Yes (LFM3-VL) | The vision `mmproj` supplies the encoder and the 2x2 merge projector. |
-| Audio input / ASR | Yes (LFM3-Audio) | The audio `mmproj` supplies the encoder; Nemotron `asr` is a separate architecture and is not supported. |
+| Audio input / ASR | Yes (LFM3-Audio, Nemotron ASR) | LFM3-Audio uses its `mmproj` encoder; Nemotron `asr` GGUFs run through `NemotronAsrRuntime` (cache-aware FastConformer + RNNT) with no projector. |
 | Speech output / TTS | Yes | ZONOS3-Mini at 44.1 kHz through the ZAC codec, and LFM3-Audio at 24 kHz through LiquidCodec, both from the model's `mmproj`. |
 
 ### Speech models
@@ -224,6 +224,7 @@ _* LFM3-1.7B was added in 1.1.1.0 as a single-run text smoke check. The tri-hybr
 |---|---|---|---|
 | ZONOS3-Mini | `Zonos3TtsRuntime` | 44.1 kHz WAV | ZAC codec; official F32 `mmproj` preferred; 27 built-in voices. |
 | LFM3-Audio-2B | `Lfm3TtsRuntime` | 24 kHz WAV | LiquidCodec; the audio encoder and codec live in the LFM3-Audio `mmproj`. |
+| Nemotron-3.5-ASR-Streaming-0.6B | `NemotronAsrRuntime` | Text | Cache-aware FastConformer-RNNT `asr` GGUF; 39 languages selected through the checkpoint's prompt MLP. |
 
 The Speech panel in Studio prints the resolved runtime, sample rate and projector before synthesizing, so a model/projector mismatch is visible before generating.
 

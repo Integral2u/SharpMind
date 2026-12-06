@@ -253,8 +253,8 @@ public sealed class GgufLoader(QuantizationOps qOps, string path, ModelConfig co
 
         if (arch.Equals("asr", StringComparison.OrdinalIgnoreCase))
             throw new NotSupportedException(
-                "This file uses the 'asr' encoder-decoder architecture (for example Nemotron ASR). " +
-                "SharpMind runs decoder-only text models; its audio encoder/decoder frontend is not implemented yet.");
+                "This file is a Nemotron ASR speech model (general.architecture='asr'). " +
+                "Load it with SharpMind.Model.Asr.NemotronAsrRuntime; the decoder-only text loader does not apply.");
         if (arch.Equals("clip", StringComparison.OrdinalIgnoreCase))
             throw new NotSupportedException(
                 "This file is a multimodal projector (mmproj), not a chat model. " +
