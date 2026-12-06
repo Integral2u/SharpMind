@@ -359,7 +359,7 @@ public sealed class GpuInferenceEngine : IInferenceEngine
         QuantDType.F32, QuantDType.BF16, QuantDType.MXFP4,
         QuantDType.Q8_0, QuantDType.Q4_0, QuantDType.Q4_1, QuantDType.Q5_0, QuantDType.Q5_1,
         QuantDType.Q2_K, QuantDType.Q3_K, QuantDType.Q4_K, QuantDType.Q5_K, QuantDType.Q6_K,
-        QuantDType.Q8_K,
+        QuantDType.Q8_K, QuantDType.IQ4_XS,
     };
 
     /// <summary>True for the quant dtypes with an on-device dequant matmul/gather kernel

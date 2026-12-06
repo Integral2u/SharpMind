@@ -38,6 +38,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `VecDotMXFP4_Scalar`. Rows that are not a multiple of 32 still use the host
   path.
 
+- **GPU IQ4_XS dequant matmul** - IQ4_XS block linears, the embedding gather
+  and the weight-tied LM head now run on the device. The 136-byte super-block's
+  fp16 super-scale, eight 6-bit sub-scales and the 16-entry `iq4nl` lattice are
+  decoded in the kernel, matching `VecDotIQ4_XS_Scalar`. Rows that are not a
+  multiple of 256 still use the host path.
+
 ## [1.1.3.0] - 2026-12-05
 
 ### Added

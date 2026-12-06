@@ -43,7 +43,8 @@ internal static class QuantMatmulKernels
     /// including the legacy <c>_S/_M/_L</c> aliases and Q8_K, whose F32 scale is widened
     /// arithmetically instead of reinterpreted.</summary>
     internal static bool IsKQuant(QuantDType q) => BaseK(q) is QuantDType.Q2_K or QuantDType.Q3_K
-        or QuantDType.Q4_K or QuantDType.Q5_K or QuantDType.Q6_K or QuantDType.Q8_K;
+        or QuantDType.Q4_K or QuantDType.Q5_K or QuantDType.Q6_K or QuantDType.Q8_K
+        or QuantDType.IQ4_XS;
 
     /// <summary>Little-endian f16 at <paramref name="block"/> -> float. Pure arithmetic, matching
     /// <c>HalfToFloat_Scalar</c>: subnormal (exp5 == 0) is <c>mant · 2^-24</c>, everything in the
@@ -260,7 +261,8 @@ internal static class QuantMatmulKernels
             QuantDType.Q5_K => 176,
             QuantDType.Q6_K => 210,
             QuantDType.Q8_K => 292,
-            _ => throw new NotSupportedException($"GPU inference supports only Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_K K-quantized weights, got {q}."),
+            QuantDType.IQ4_XS => 136,
+            _ => throw new NotSupportedException($"GPU inference supports only Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_K/IQ4_XS K-quantized weights, got {q}."),
         };
     }
 
@@ -273,7 +275,8 @@ internal static class QuantMatmulKernels
         if (q == QuantDType.Q4_K) return 144;
         if (q == QuantDType.Q5_K) return 176;
         if (q == QuantDType.Q6_K) return 210;
-        return 292;   // Q8_K
+        if (q == QuantDType.Q8_K) return 292;
+        return 136;   // IQ4_XS
     }
 
     /// <summary>Q8_K's block scale is a little-endian IEEE F32; widen it arithmetically because
@@ -290,6 +293,15 @@ internal static class QuantMatmulKernels
             return 0f;   // real scales are finite; inf/NaN are not valid weights
         return sign * (1f + (float)mant / 8388608f) * XMath.Exp2(exp - 127);
     }
+
+    /// <summary>The 16-entry IQ4_NL lattice indexed by an IQ4_XS nibble.</summary>
+    private static float Iq4NlValue(int nib) => nib switch
+    {
+        0 => -127f, 1 => -104f, 2 => -83f, 3 => -65f,
+        4 => -49f, 5 => -35f, 6 => -22f, 7 => -10f,
+        8 => 1f, 9 => 13f, 10 => 25f, 11 => 38f,
+        12 => 53f, 13 => 69f, 14 => 89f, _ => 113f,
+    };
 
     /// <summary>The Q4_K/Q5_K six-bit scale and min of sub-block <paramref name="j"/> (0..7), packed
     /// across the 12 byte fields at scales + 0. Mirrors <c>GetScaleMinK4_*_Scalar</c>.</summary>
@@ -378,6 +390,18 @@ internal static class QuantMatmulKernels
         }
         if (q == QuantDType.Q8_K)
             return ReadFloat32(w, block) * ToSByte(w[block + 4 + pos]);
+        if (q == QuantDType.IQ4_XS)
+        {
+            float d = ReadHalf(w, block);
+            ushort scalesH = (ushort)(w[block + 2] | (w[block + 3] << 8));
+            int ib = pos >> 5;
+            int ls = ((w[block + 4 + ib / 2] >> (4 * (ib % 2))) & 0x0F)
+                | (((scalesH >> (2 * ib)) & 0x03) << 4);
+            long qsBase = block + 8 + ib * 16;
+            int j = pos & 31;
+            int nib4 = j < 16 ? (w[qsBase + j] & 0x0F) : (w[qsBase + j - 16] >> 4);
+            return d * (ls - 32) * Iq4NlValue(nib4);
+        }
         // Q6_K
         float dAll6 = ReadHalf(w, block + 208);
         int nOff = (pos >> 7) << 7;                                    // 0 or 128

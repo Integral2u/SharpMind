@@ -717,4 +717,79 @@ public sealed class GpuQuantMatmulTests
     {
         Assert.Contains(QuantDType.MXFP4, GpuInferenceEngine.SupportedDtypes);
     }
+
+    private static byte[] RandomIQ4XS(int rows, int cols, Random rng)
+    {
+        int blocks = rows * cols / QK_K;
+        var raw = new byte[blocks * 136];
+        for (int b = 0; b < blocks; b++)
+        {
+            int o = b * 136;
+            raw[o] = 0x00;
+            raw[o + 1] = 0x3C;   // fp16 1.0
+            raw[o + 2] = (byte)rng.Next(0, 256);
+            raw[o + 3] = (byte)rng.Next(0, 256);
+            for (int j = 4; j < 136; j++) raw[o + j] = (byte)rng.Next(0, 256);
+        }
+        return raw;
+    }
+
+    [Fact]
+    public unsafe void IQ4XSMatmul_AgreesWithVecDotScalar()
+    {
+        int M = 4, K = 256, N = 32;
+        var rnd = new Random(61);
+        byte[] raw = RandomIQ4XS(N, K, rnd);
+        var x = new float[M * K];
+        for (int i = 0; i < x.Length; i++) x[i] = (float)(rnd.NextDouble() * 2 - 1) * 0.5f;
+
+        var want = new float[M * N];
+        fixed (float* px = x)
+        fixed (byte* praw = raw)
+            for (int i = 0; i < M; i++)
+                for (int o = 0; o < N; o++)
+                    want[i * N + o] = QuantizationKernels.VecDotIQ4_XS_Scalar(px + i * K, praw, o, K);
+
+        using var xb = new DeviceBuffer(Dev, M, K);
+        using var yb = new DeviceBuffer(Dev, M, N);
+        using var wb = new DeviceByteBuffer(Dev.Accelerator, raw);
+        xb.Tensor.Upload(x);
+        Dev.Kernels.DequantMatmul(yb.Tensor, xb.Tensor, wb, K, N, QuantDType.IQ4_XS);
+        var got = yb.Tensor.ToArray();
+
+        GpuTestDevice.AssertClose(want, got, 1e-5, "IQ4_XSMatmul vs VecDotIQ4_XS_Scalar");
+    }
+
+    [Fact]
+    public void IQ4XSGather_AgreesWithBlockDecode()
+    {
+        int V = 8, K = 256;
+        var rnd = new Random(62);
+        byte[] raw = RandomIQ4XS(V, K, rnd);
+        var decoded = new float[V * K];
+        using (var ms = new MemoryStream(raw))
+        using (var reader = new BinaryReader(ms))
+            QuantizationKernels.ReadIQ4_XS_Scalar(reader, decoded, decoded.Length);
+
+        var ids = new int[] { 3, 7, 0, 5 };
+        int M = ids.Length;
+        var want = new float[M * K];
+        for (int i = 0; i < M; i++)
+            for (int d = 0; d < K; d++)
+                want[i * K + d] = decoded[ids[i] * K + d];
+
+        using var xb = new DeviceBuffer(Dev, M, K);
+        using var tb = new DeviceByteBuffer(Dev.Accelerator, raw);
+        using var idsDev = Dev.UploadInts(ids);
+        Dev.Kernels.DequantGather(xb.Tensor, tb, idsDev.View, K, QuantDType.IQ4_XS);
+        var got = xb.Tensor.ToArray();
+
+        GpuTestDevice.AssertClose(want, got, 1e-5, "IQ4_XSGather vs IQ4_XS block decode");
+    }
+
+    [Fact]
+    public void IQ4XS_IsReportedAsOnDevice()
+    {
+        Assert.Contains(QuantDType.IQ4_XS, GpuInferenceEngine.SupportedDtypes);
+    }
 }
