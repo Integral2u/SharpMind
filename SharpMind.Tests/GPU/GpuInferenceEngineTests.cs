@@ -690,7 +690,7 @@ public sealed class GpuInferenceEngineTests : IClassFixture<GpuInferenceEngineTe
     /// InferenceLinearLayer whose "weight" only backs RawQuantizedData — running the GPU F32 GEMMs on
     /// it used to read far past the tensor ("B holds N floats, GEMM needs M"). The engine now
     /// accepts it: dtypes with a device kernel run their quantized matmul on-device, any other quant
-    /// (e.g. F16) is host-routed per tensor, and a F32-resident layer (raw null) is an ordinary
+    /// (e.g. IQ1_S) is host-routed per tensor, and a F32-resident layer (raw null) is an ordinary
     /// float GEMM — so a quantized-resident model in any quant the CPU transformer runs is runnable,
     /// never a refusal.</summary>
     [Fact]
@@ -703,7 +703,7 @@ public sealed class GpuInferenceEngineTests : IClassFixture<GpuInferenceEngineTe
         GpuInferenceEngine.ValidateSupported(inference, sc);   // must not throw
     }
 
-    /// <summary>A quant with no on-device kernel — F16 — is host-routed by <see cref="GpuLinear"/>:
+    /// <summary>A quant with no on-device kernel — IQ1_S — is host-routed by <see cref="GpuLinear"/>:
     /// download x, run the layer's own CPU quantized matmul, upload y. The result must match running
     /// the same layer's forward directly on the host (same raw bytes, same kernel function), modulo
     /// the device round-trip.</summary>
@@ -714,7 +714,7 @@ public sealed class GpuInferenceEngineTests : IClassFixture<GpuInferenceEngineTe
         var rnd = new Random(11);
         var w = new float[outF * inF];
         for (int i = 0; i < w.Length; i++) w[i] = (float)(rnd.NextDouble() * 2 - 1) * 0.5f;
-        byte[] raw = TensorQuantizer.Quantize(w, [outF, inF], QuantDType.F16);
+        byte[] raw = new byte[outF * (inF / 256) * 50];   // IQ1_S: 50 bytes per 256-value block
 
         var b = new float[outF];
         for (int i = 0; i < b.Length; i++) b[i] = (float)(rnd.NextDouble() * 2 - 1) * 0.1f;
@@ -722,7 +722,7 @@ public sealed class GpuInferenceEngineTests : IClassFixture<GpuInferenceEngineTe
         using var biasTensor = Tensor<float>.From(b, outF);
         using var layer = LinearLayerFactory.Create(
             "host_route", inF, outF, bias: true, weight: null, biasTensor: biasTensor,
-            QuantDType.F16, SharpMindConfig.Gpt.ToJigSawMapping(parallel: false));
+            QuantDType.IQ1_S, SharpMindConfig.Gpt.ToJigSawMapping(parallel: false));
         layer.SetRawWeight(raw);
 
         var x = new float[m * inF];
@@ -741,7 +741,7 @@ public sealed class GpuInferenceEngineTests : IClassFixture<GpuInferenceEngineTe
         gl.Forward(yDev, xDev, arena);
         var got = yDev.ToArray();
 
-        GpuTestDevice.AssertClose(want, got, 1e-5, "host-routed F16 linear vs host forward");
+        GpuTestDevice.AssertClose(want, got, 1e-5, "host-routed IQ1_S linear vs host forward");
     }
 
     private static ModelMetaData Meta(params (string Name, QuantDType Dtype)[] tensors) => new()
@@ -750,7 +750,7 @@ public sealed class GpuInferenceEngineTests : IClassFixture<GpuInferenceEngineTe
     };
 
     /// <summary>The metadata-only, pre-weight-load gate accepts everything the CPU transformer can run:
-    /// F32, the on-device block quants (Q8_0/Q4_0/…), and quants with no device kernel — F16 here —
+    /// F32, the on-device block quants (Q8_0/Q4_0/…), and quants with no device kernel — IQ1_S here —
     /// which fall back to the host per tensor. <see cref="GpuInferenceEngine.DescribeCpuFallback"/>
     /// reports which quants actually land on block linears, so the host can consent before loading
     /// any weights.</summary>
@@ -764,20 +764,20 @@ public sealed class GpuInferenceEngineTests : IClassFixture<GpuInferenceEngineTe
         Assert.Null(GpuInferenceEngine.DescribeCpuFallback(meta, Cfg, sc));
     }
 
-    /// <summary>A quant the engine has no kernel for — F16 here — never refuses the pre-load gate:
+    /// <summary>A quant the engine has no kernel for — IQ1_S here — never refuses the pre-load gate:
     /// it is a per-tensor host fallback, so the metadata gate must not make the host reject a file it
     /// can run. The fallback description still names it for the consent dialog.</summary>
     [Fact]
     public void CheckSupported_AcceptsMetadataWithUnsupportedQuant()
     {
         var sc = SharpMindConfig.Llama with { Hardware = HardwareTier.Scalar };
-        var meta = Meta(("blk.0.attn_wq.weight", QuantDType.F16));
+        var meta = Meta(("blk.0.attn_wq.weight", QuantDType.IQ1_S));
 
         Assert.True(GpuInferenceEngine.CheckSupported(meta, Cfg, sc, out var reason), reason);
 
         var description = GpuInferenceEngine.DescribeCpuFallback(meta, Cfg, sc);
         Assert.NotNull(description);
-        Assert.Contains("F16", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("IQ1_S", description, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("CPU", description, StringComparison.OrdinalIgnoreCase);
     }
 
@@ -793,10 +793,10 @@ public sealed class GpuInferenceEngineTests : IClassFixture<GpuInferenceEngineTe
         Assert.Null(factory.CheckSupported(Meta(("blk.0.attn_wq.weight", QuantDType.Q8_0)), Cfg, sc));
         Assert.Null(factory.DescribeCpuFallback(Meta(("blk.0.attn_wq.weight", QuantDType.Q8_0)), Cfg, sc));
 
-        var f16 = Meta(("blk.0.attn_wq.weight", QuantDType.F16));
-        Assert.Null(factory.CheckSupported(f16, Cfg, sc));   // accepted, not refused
-        var description = factory.DescribeCpuFallback(f16, Cfg, sc);
+        var iq1s = Meta(("blk.0.attn_wq.weight", QuantDType.IQ1_S));
+        Assert.Null(factory.CheckSupported(iq1s, Cfg, sc));   // accepted, not refused
+        var description = factory.DescribeCpuFallback(iq1s, Cfg, sc);
         Assert.NotNull(description);
-        Assert.Contains("F16", description, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("IQ1_S", description, StringComparison.OrdinalIgnoreCase);
     }
 }

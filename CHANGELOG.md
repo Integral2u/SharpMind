@@ -44,6 +44,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   decoded in the kernel, matching `VecDotIQ4_XS_Scalar`. Rows that are not a
   multiple of 256 still use the host path.
 
+- **GPU F16 dequant matmul** - F16 block linears, the embedding gather and the
+  weight-tied LM head now run on the device using the existing IEEE-half
+  widening. Rows that are not a multiple of 32 still use the host path.
+
 ## [1.1.3.0] - 2026-12-05
 
 ### Added

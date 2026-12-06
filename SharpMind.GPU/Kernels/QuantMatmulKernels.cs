@@ -102,9 +102,10 @@ internal static class QuantMatmulKernels
         QuantDType.Q4_1 => 20,
         QuantDType.Q5_0 => 22,
         QuantDType.Q5_1 => 24,
+        QuantDType.F16 => 64,
         QuantDType.BF16 => 64,
         QuantDType.MXFP4 => 17,
-        _ => throw new NotSupportedException($"GPU inference supports only BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/MXFP4 quantized weights, got {q}."),
+        _ => throw new NotSupportedException($"GPU inference supports only F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/MXFP4 quantized weights, got {q}."),
     };
 
     /// <summary>Throw-free <see cref="BlockBytes"/> for use inside device kernels (ILGPU rejects
@@ -115,7 +116,7 @@ internal static class QuantMatmulKernels
         : q == QuantDType.Q4_1 ? 20
         : q == QuantDType.Q5_0 ? 22
         : q == QuantDType.Q5_1 ? 24
-        : q == QuantDType.BF16 ? 64 : 17;   // MXFP4: E8M0 + 16 nibble bytes
+        : q == QuantDType.F16 || q == QuantDType.BF16 ? 64 : 17;   // MXFP4: E8M0 + 16 nibble bytes
 
     /// <summary>Q8_0 stores quantized values as two's-complement sbyte; reinterpret the raw byte.</summary>
     private static int ToSByte(byte b) => b < 128 ? (int)b : b - 256;
@@ -188,6 +189,19 @@ internal static class QuantMatmulKernels
             y[idx] = (float)acc;
             return;
         }
+        if (q == QuantDType.F16)
+        {
+            for (int b = 0; b < nBlocks; b++)
+            {
+                long f16Block = (long)o * nBlocks * blockBytes + (long)b * blockBytes;
+                int inBaseF16 = b * QK;
+                int endF16 = inBaseF16 + QK < K ? QK : K - inBaseF16;
+                for (int t = 0; t < endF16; t++)
+                    acc += (double)x[inRow + inBaseF16 + t] * ReadHalf(w, f16Block + t * 2);
+            }
+            y[idx] = (float)acc;
+            return;
+        }
         for (int b = 0; b < nBlocks; b++)
         {
             long block = (long)o * nBlocks * blockBytes + (long)b * blockBytes;
@@ -232,6 +246,11 @@ internal static class QuantMatmulKernels
                 ? (table[block + 1 + tq] & 0x0F)
                 : (table[block + 1 + tq - QK / 2] >> 4);
             x[idx] = ReadE8M0(table[block]) * Mxfp4Value(nib);
+            return;
+        }
+        if (q == QuantDType.F16)
+        {
+            x[idx] = ReadHalf(table, block + tq * 2);
             return;
         }
         float scale = ReadHalf(table, block);

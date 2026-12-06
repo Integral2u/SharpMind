@@ -202,7 +202,7 @@ public sealed class SessionLauncherSemanticsTests
     [Fact]
     public async Task LoadModelAsync_CpuFallbackConsent_RefusesBeforeLoad_ThenLoadsAfterConsent()
     {
-        // A quant with no on-device kernel (the fake factory reports F16 host fallback) must be
+        // A quant with no on-device kernel (the fake factory reports IQ1_S host fallback) must be
         // refused from the metadata alone — before any weight is read — as a consent signal
         // (CpuFallbackWarning), never as a hard Error, until the caller sets AllowCpuFallback.
         using var temp = new TempDirectory();
@@ -217,7 +217,7 @@ public sealed class SessionLauncherSemanticsTests
         Assert.Null(first.Loaded);
         Assert.Null(first.AcceleratorRefusal);
         Assert.NotNull(first.CpuFallbackWarning);
-        Assert.Contains("F16", first.CpuFallbackWarning, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("IQ1_S", first.CpuFallbackWarning, StringComparison.OrdinalIgnoreCase);
 
         // The same load with consent (what the picker's "Allow CPU fallback" sentinel sets) retries
         // past the metadata gate and proceeds to a real load.
@@ -276,7 +276,7 @@ public sealed class SessionLauncherSemanticsTests
 
     /// <summary>
     /// Fake accelerator discovered from SharpMind.Tests.dll by the launcher's metadata gate: its
-    /// inference factory runs the model but reports a per-tensor CPU-fallback (F16) from the
+    /// inference factory runs the model but reports a per-tensor CPU-fallback (IQ1_S) from the
     /// metadata alone — the consent signal <see cref="ModelLoadResult.CpuFallbackWarning"/>.
     /// </summary>
     public sealed class CpuFallbackConsentAcceleratorPlugin : IAcceleratorPlugin
@@ -290,7 +290,7 @@ public sealed class SessionLauncherSemanticsTests
             public IInferenceEngine? TryCreate(InferenceEngineContext context, out string? reason) { reason = null; return null; }
             public string? CheckSupported(ModelMetaData meta, ModelConfig modelConfig, SharpMindConfig config) => null;
             public string? DescribeCpuFallback(ModelMetaData meta, ModelConfig modelConfig, SharpMindConfig config)
-                => "will run on the CPU: F16 weights (block linears); the rest of the model stays on the GPU.";
+                => "will run on the CPU: IQ1_S weights (block linears); the rest of the model stays on the GPU.";
         }
     }
 
