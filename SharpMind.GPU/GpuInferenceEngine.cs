@@ -349,9 +349,8 @@ public sealed class GpuInferenceEngine : IInferenceEngine
     /// <see cref="CheckSupported(ModelMetaData, ModelConfig, SharpMindConfig)"/> gate, and
     /// <see cref="DescribeCpuFallback(ModelMetaData, ModelConfig, SharpMindConfig)"/>. F32 layers use
     /// the ordinary GEMM (the raw bytes are a full float weight); the block quants and K-quants run
-    /// the on-device dequant matmul/gather. Dtypes absent here (notably Q8_K, whose block holds an
-    /// F32 scale ILGPU device code cannot reinterpret, and the deferred dtypes with no kernel at all)
-    /// are not refused: a block linear in such a quant falls back per-tensor to the host
+    /// the on-device dequant matmul/gather. Dtypes absent here (F16 and the deferred dtypes with no
+    /// kernel at all) are not refused: a block linear in such a quant falls back per-tensor to the host
     /// <see cref="SharpMind.Model.Layers.InferenceLinearLayer"/> forward, which handles every quant the
     /// CPU transformer runs.
     /// </summary>
@@ -360,6 +359,7 @@ public sealed class GpuInferenceEngine : IInferenceEngine
         QuantDType.F32, QuantDType.BF16,
         QuantDType.Q8_0, QuantDType.Q4_0, QuantDType.Q4_1, QuantDType.Q5_0, QuantDType.Q5_1,
         QuantDType.Q2_K, QuantDType.Q3_K, QuantDType.Q4_K, QuantDType.Q5_K, QuantDType.Q6_K,
+        QuantDType.Q8_K,
     };
 
     /// <summary>True for the quant dtypes with an on-device dequant matmul/gather kernel

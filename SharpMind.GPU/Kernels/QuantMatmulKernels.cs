@@ -40,11 +40,10 @@ internal static class QuantMatmulKernels
     };
 
     /// <summary>True for the K-quant family (super-blocks of 256) this engine runs on the device,
-    /// including the legacy <c>_S/_M/_L</c> aliases. Q8_K is deliberately absent: its block holds an
-    /// F32 scale, which ILGPU device code cannot reinterpret without an FFI, so it has no kernel
-    /// and the host's <see cref="GpuInferenceEngine.SupportedDtypes"/> gate refuses it up front.</summary>
+    /// including the legacy <c>_S/_M/_L</c> aliases and Q8_K, whose F32 scale is widened
+    /// arithmetically instead of reinterpreted.</summary>
     internal static bool IsKQuant(QuantDType q) => BaseK(q) is QuantDType.Q2_K or QuantDType.Q3_K
-        or QuantDType.Q4_K or QuantDType.Q5_K or QuantDType.Q6_K;
+        or QuantDType.Q4_K or QuantDType.Q5_K or QuantDType.Q6_K or QuantDType.Q8_K;
 
     /// <summary>Little-endian f16 at <paramref name="block"/> -> float. Pure arithmetic, matching
     /// <c>HalfToFloat_Scalar</c>: subnormal (exp5 == 0) is <c>mant · 2^-24</c>, everything in the
@@ -215,7 +214,8 @@ internal static class QuantMatmulKernels
             QuantDType.Q4_K => 144,
             QuantDType.Q5_K => 176,
             QuantDType.Q6_K => 210,
-            _ => throw new NotSupportedException($"GPU inference supports only Q2_K/Q3_K/Q4_K/Q5_K/Q6_K K-quantized weights, got {q}."),
+            QuantDType.Q8_K => 292,
+            _ => throw new NotSupportedException($"GPU inference supports only Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_K K-quantized weights, got {q}."),
         };
     }
 
@@ -227,7 +227,23 @@ internal static class QuantMatmulKernels
         if (q == QuantDType.Q3_K) return 110;
         if (q == QuantDType.Q4_K) return 144;
         if (q == QuantDType.Q5_K) return 176;
-        return 210;   // Q6_K
+        if (q == QuantDType.Q6_K) return 210;
+        return 292;   // Q8_K
+    }
+
+    /// <summary>Q8_K's block scale is a little-endian IEEE F32; widen it arithmetically because
+    /// ILGPU device code has no bit-reinterpret intrinsic.</summary>
+    private static float ReadFloat32(ArrayView<byte> w, long offset)
+    {
+        int bits = w[offset] | (w[offset + 1] << 8) | (w[offset + 2] << 16) | (w[offset + 3] << 24);
+        int exp = (bits >> 23) & 0xFF;
+        int mant = bits & 0x7FFFFF;
+        float sign = bits < 0 ? -1f : 1f;
+        if (exp == 0)
+            return mant == 0 ? 0f : sign * ((float)mant / 8388608f) * 1.17549435e-38f;
+        if (exp == 255)
+            return 0f;   // real scales are finite; inf/NaN are not valid weights
+        return sign * (1f + (float)mant / 8388608f) * XMath.Exp2(exp - 127);
     }
 
     /// <summary>The Q4_K/Q5_K six-bit scale and min of sub-block <paramref name="j"/> (0..7), packed
@@ -315,6 +331,8 @@ internal static class QuantMatmulKernels
             q5 |= hAdd;
             return (float)sc * q5 * d - (float)mn * min;
         }
+        if (q == QuantDType.Q8_K)
+            return ReadFloat32(w, block) * ToSByte(w[block + 4 + pos]);
         // Q6_K
         float dAll6 = ReadHalf(w, block + 208);
         int nOff = (pos >> 7) << 7;                                    // 0 or 128

@@ -566,4 +566,70 @@ public sealed class GpuQuantMatmulTests
     {
         Assert.Contains(QuantDType.BF16, GpuInferenceEngine.SupportedDtypes);
     }
+
+    [Fact]
+    public unsafe void Q8KMatmul_AgreesWithVecDotScalar()
+    {
+        int M = 4, K = 256, N = 96;
+        var rnd = new Random(41);
+        var w = new float[N * K];
+        for (int i = 0; i < w.Length; i++) w[i] = (float)(rnd.NextDouble() * 2 - 1) * 0.5f;
+        byte[] raw = TensorQuantizer.Quantize(w, [N, K], QuantDType.Q8_K);
+        var x = new float[M * K];
+        for (int i = 0; i < x.Length; i++) x[i] = (float)(rnd.NextDouble() * 2 - 1) * 0.5f;
+
+        var want = new float[M * N];
+        fixed (float* px = x)
+        fixed (byte* praw = raw)
+            for (int i = 0; i < M; i++)
+                for (int o = 0; o < N; o++)
+                    want[i * N + o] = QuantizationKernels.VecDotQ8K_Scalar(px + i * K, praw, o, K);
+
+        using var xb = new DeviceBuffer(Dev, M, K);
+        using var yb = new DeviceBuffer(Dev, M, N);
+        using var wb = new DeviceByteBuffer(Dev.Accelerator, raw);
+        xb.Tensor.Upload(x);
+        Dev.Kernels.DequantMatmul(yb.Tensor, xb.Tensor, wb, K, N, QuantDType.Q8_K);
+        var got = yb.Tensor.ToArray();
+
+        GpuTestDevice.AssertClose(want, got, 1e-5, "Q8_KMatmul vs VecDotQ8K_Scalar");
+    }
+
+    [Fact]
+    public void Q8KGather_AgreesWithBlockDecode()
+    {
+        int V = 64, K = 256;
+        var rnd = new Random(42);
+        var emb = new float[V * K];
+        for (int i = 0; i < emb.Length; i++) emb[i] = (float)(rnd.NextDouble() * 2 - 1) * 0.5f;
+        byte[] raw = TensorQuantizer.Quantize(emb, [V, K], QuantDType.Q8_K);
+
+        var ids = new int[] { 3, 40, 9, 1, 63 };
+        int M = ids.Length;
+        var want = new float[M * K];
+        for (int i = 0; i < M; i++)
+            for (int d = 0; d < K; d++)
+            {
+                long g = (long)ids[i] * K + d;
+                int block = (int)(g / QK_K);
+                int pos = (int)(g % QK_K);
+                float scale = BitConverter.ToSingle(raw, block * 292);
+                int q = unchecked((sbyte)raw[block * 292 + 4 + pos]);
+                want[i * K + d] = q * scale;
+            }
+
+        using var xb = new DeviceBuffer(Dev, M, K);
+        using var tb = new DeviceByteBuffer(Dev.Accelerator, raw);
+        using var idsDev = Dev.UploadInts(ids);
+        Dev.Kernels.DequantGather(xb.Tensor, tb, idsDev.View, K, QuantDType.Q8_K);
+        var got = xb.Tensor.ToArray();
+
+        GpuTestDevice.AssertClose(want, got, 1e-5, "Q8_KGather vs Q8_K block decode");
+    }
+
+    [Fact]
+    public void Q8K_IsReportedAsOnDevice()
+    {
+        Assert.Contains(QuantDType.Q8_K, GpuInferenceEngine.SupportedDtypes);
+    }
 }

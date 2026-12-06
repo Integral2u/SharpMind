@@ -26,6 +26,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `VecDotBF16_Scalar` on identical raw bytes. Rows that are not a multiple of
   32 still use the host path.
 
+- **GPU Q8_K dequant matmul** - Q8_K block linears, the embedding gather and
+  the weight-tied LM head now run on the device. The 292-byte super-block's
+  F32 scale is widened arithmetically, so the kernel matches
+  `VecDotQ8K_Scalar` on identical raw bytes. Rows that are not a multiple of
+  256 still use the host path.
+
 ## [1.1.3.0] - 2026-12-05
 
 ### Added
