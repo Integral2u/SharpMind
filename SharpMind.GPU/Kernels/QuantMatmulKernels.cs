@@ -77,6 +77,22 @@ internal static class QuantMatmulKernels
         return sign * (1f + (float)mant / 128f) * XMath.Exp2(exp - 127);
     }
 
+    /// <summary>E8M0 power-of-two scale: e=0 is 2^-126, e=255 is NaN, else 2^(e-127).</summary>
+    private static float ReadE8M0(byte e)
+    {
+        if (e == 255) return 0f;   // real scales are finite
+        return e == 0 ? 1.17549435e-38f : XMath.Exp2(e - 127);
+    }
+
+    /// <summary>The E2M1 lattice indexed by an MXFP4 nibble.</summary>
+    private static float Mxfp4Value(int nib) => nib switch
+    {
+        0 => 0f, 1 => 0.5f, 2 => 1f, 3 => 1.5f,
+        4 => 2f, 5 => 3f, 6 => 4f, 7 => 6f,
+        8 => 0f, 9 => -0.5f, 10 => -1f, 11 => -1.5f,
+        12 => -2f, 13 => -3f, 14 => -4f, _ => -6f,
+    };
+
     /// <summary>Block size in raw bytes for the block quants this engine runs on the device.</summary>
     internal static int BlockBytes(QuantDType q) => q switch
     {
@@ -86,7 +102,8 @@ internal static class QuantMatmulKernels
         QuantDType.Q5_0 => 22,
         QuantDType.Q5_1 => 24,
         QuantDType.BF16 => 64,
-        _ => throw new NotSupportedException($"GPU inference supports only BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1 quantized weights, got {q}."),
+        QuantDType.MXFP4 => 17,
+        _ => throw new NotSupportedException($"GPU inference supports only BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/MXFP4 quantized weights, got {q}."),
     };
 
     /// <summary>Throw-free <see cref="BlockBytes"/> for use inside device kernels (ILGPU rejects
@@ -96,7 +113,8 @@ internal static class QuantMatmulKernels
         : q == QuantDType.Q4_0 ? 18
         : q == QuantDType.Q4_1 ? 20
         : q == QuantDType.Q5_0 ? 22
-        : q == QuantDType.Q5_1 ? 24 : 64;   // BF16: 32 elements * 2 bytes
+        : q == QuantDType.Q5_1 ? 24
+        : q == QuantDType.BF16 ? 64 : 17;   // MXFP4: E8M0 + 16 nibble bytes
 
     /// <summary>Q8_0 stores quantized values as two's-complement sbyte; reinterpret the raw byte.</summary>
     private static int ToSByte(byte b) => b < 128 ? (int)b : b - 256;
@@ -150,6 +168,25 @@ internal static class QuantMatmulKernels
             y[idx] = (float)acc;
             return;
         }
+        if (q == QuantDType.MXFP4)
+        {
+            for (int b = 0; b < nBlocks; b++)
+            {
+                long mxBlock = (long)o * nBlocks * blockBytes + (long)b * blockBytes;
+                float d = ReadE8M0(w[mxBlock]);
+                int inBaseMx = b * QK;
+                int endMx = inBaseMx + QK < K ? QK : K - inBaseMx;
+                for (int t = 0; t < endMx; t++)
+                {
+                    int nib = t < QK / 2
+                        ? (w[mxBlock + 1 + t] & 0x0F)
+                        : (w[mxBlock + 1 + t - QK / 2] >> 4);
+                    acc += (double)x[inRow + inBaseMx + t] * (d * Mxfp4Value(nib));
+                }
+            }
+            y[idx] = (float)acc;
+            return;
+        }
         for (int b = 0; b < nBlocks; b++)
         {
             long block = (long)o * nBlocks * blockBytes + (long)b * blockBytes;
@@ -186,6 +223,14 @@ internal static class QuantMatmulKernels
         if (q == QuantDType.BF16)
         {
             x[idx] = ReadBF16(table, block + tq * 2);
+            return;
+        }
+        if (q == QuantDType.MXFP4)
+        {
+            int nib = tq < QK / 2
+                ? (table[block + 1 + tq] & 0x0F)
+                : (table[block + 1 + tq - QK / 2] >> 4);
+            x[idx] = ReadE8M0(table[block]) * Mxfp4Value(nib);
             return;
         }
         float scale = ReadHalf(table, block);

@@ -32,6 +32,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `VecDotQ8K_Scalar` on identical raw bytes. Rows that are not a multiple of
   256 still use the host path.
 
+- **GPU MXFP4 dequant matmul** - MXFP4 block linears, the embedding gather and
+  the weight-tied LM head now run on the device. The 17-byte block's E8M0
+  exponent and E2M1 nibbles are decoded with the same lattice as
+  `VecDotMXFP4_Scalar`. Rows that are not a multiple of 32 still use the host
+  path.
+
 ## [1.1.3.0] - 2026-12-05
 
 ### Added

@@ -356,7 +356,7 @@ public sealed class GpuInferenceEngine : IInferenceEngine
     /// </summary>
     public static readonly IReadOnlySet<QuantDType> SupportedDtypes = new HashSet<QuantDType>
     {
-        QuantDType.F32, QuantDType.BF16,
+        QuantDType.F32, QuantDType.BF16, QuantDType.MXFP4,
         QuantDType.Q8_0, QuantDType.Q4_0, QuantDType.Q4_1, QuantDType.Q5_0, QuantDType.Q5_1,
         QuantDType.Q2_K, QuantDType.Q3_K, QuantDType.Q4_K, QuantDType.Q5_K, QuantDType.Q6_K,
         QuantDType.Q8_K,
@@ -375,7 +375,7 @@ public sealed class GpuInferenceEngine : IInferenceEngine
     /// </summary>
     internal static bool NeedsHostDequant(int rowLength, QuantDType dtype)
     {
-        if (dtype == QuantDType.BF16)
+        if (dtype is QuantDType.BF16 or QuantDType.MXFP4)
             return rowLength % Kernels.QuantMatmulKernels.QK != 0;
 
         int block = QuantizationOps.GetBlockSize(dtype);

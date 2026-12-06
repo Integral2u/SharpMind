@@ -632,4 +632,89 @@ public sealed class GpuQuantMatmulTests
     {
         Assert.Contains(QuantDType.Q8_K, GpuInferenceEngine.SupportedDtypes);
     }
+
+    private static byte[] RandomMXFP4(int rows, int cols, Random rng)
+    {
+        int nBlocks = (cols + QK - 1) / QK;
+        var raw = new byte[rows * nBlocks * 17];
+        for (int r = 0; r < rows; r++)
+            for (int b = 0; b < nBlocks; b++)
+            {
+                int o = (r * nBlocks + b) * 17;
+                raw[o] = (byte)rng.Next(120, 135);   // 2^-7 .. 2^7
+                for (int j = 0; j < 16; j++) raw[o + 1 + j] = (byte)rng.Next(0, 256);
+            }
+        return raw;
+    }
+
+    private static float Mxfp4Value(int nib) => nib switch
+    {
+        0 => 0f, 1 => 0.5f, 2 => 1f, 3 => 1.5f,
+        4 => 2f, 5 => 3f, 6 => 4f, 7 => 6f,
+        8 => 0f, 9 => -0.5f, 10 => -1f, 11 => -1.5f,
+        12 => -2f, 13 => -3f, 14 => -4f, _ => -6f,
+    };
+
+    [Fact]
+    public unsafe void MXFP4Matmul_AgreesWithVecDotScalar()
+    {
+        int M = 4, K = 64, N = 32;
+        var rnd = new Random(51);
+        byte[] raw = RandomMXFP4(N, K, rnd);
+        var x = new float[M * K];
+        for (int i = 0; i < x.Length; i++) x[i] = (float)(rnd.NextDouble() * 2 - 1) * 0.5f;
+
+        var want = new float[M * N];
+        fixed (float* px = x)
+        fixed (byte* praw = raw)
+            for (int i = 0; i < M; i++)
+                for (int o = 0; o < N; o++)
+                    want[i * N + o] = QuantizationKernels.VecDotMXFP4_Scalar(px + i * K, praw, o, K);
+
+        using var xb = new DeviceBuffer(Dev, M, K);
+        using var yb = new DeviceBuffer(Dev, M, N);
+        using var wb = new DeviceByteBuffer(Dev.Accelerator, raw);
+        xb.Tensor.Upload(x);
+        Dev.Kernels.DequantMatmul(yb.Tensor, xb.Tensor, wb, K, N, QuantDType.MXFP4);
+        var got = yb.Tensor.ToArray();
+
+        GpuTestDevice.AssertClose(want, got, 1e-5, "MXFP4Matmul vs VecDotMXFP4_Scalar");
+    }
+
+    [Fact]
+    public void MXFP4Gather_AgreesWithBlockDecode()
+    {
+        int V = 16, K = 64;
+        var rnd = new Random(52);
+        byte[] raw = RandomMXFP4(V, K, rnd);
+        var ids = new int[] { 3, 11, 0, 7 };
+        int M = ids.Length;
+        int nBlocks = (K + QK - 1) / QK;
+        var want = new float[M * K];
+        for (int i = 0; i < M; i++)
+            for (int d = 0; d < K; d++)
+            {
+                int block = (ids[i] * nBlocks + d / QK) * 17;
+                float scale = QuantizationKernels.E8M0ToFloat_Scalar(raw[block]);
+                int t = d % QK;
+                int nib = t < QK / 2
+                    ? (raw[block + 1 + t] & 0x0F)
+                    : (raw[block + 1 + t - QK / 2] >> 4);
+                want[i * K + d] = scale * Mxfp4Value(nib);
+            }
+
+        using var xb = new DeviceBuffer(Dev, M, K);
+        using var tb = new DeviceByteBuffer(Dev.Accelerator, raw);
+        using var idsDev = Dev.UploadInts(ids);
+        Dev.Kernels.DequantGather(xb.Tensor, tb, idsDev.View, K, QuantDType.MXFP4);
+        var got = xb.Tensor.ToArray();
+
+        GpuTestDevice.AssertClose(want, got, 1e-5, "MXFP4Gather vs MXFP4 block decode");
+    }
+
+    [Fact]
+    public void MXFP4_IsReportedAsOnDevice()
+    {
+        Assert.Contains(QuantDType.MXFP4, GpuInferenceEngine.SupportedDtypes);
+    }
 }
