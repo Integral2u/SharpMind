@@ -48,6 +48,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   weight-tied LM head now run on the device using the existing IEEE-half
   widening. Rows that are not a multiple of 32 still use the host path.
 
+- **GPU IQ2/IQ3 dequant matmul** - IQ2_XXS, IQ2_XS, IQ3_XXS, IQ2_S and IQ3_S
+  block linears, the embedding gather and the weight-tied LM head now run on
+  the device. Their grid and sign tables are uploaded once per accelerator and
+  passed to the K-quant kernel; the decode matches the matching `VecDot*` and
+  `Read*` CPU oracles. Rows that are not a multiple of 256 still use the host
+  path.
+
 ## [1.1.3.0] - 2026-12-05
 
 ### Added

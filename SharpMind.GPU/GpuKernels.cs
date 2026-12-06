@@ -32,8 +32,9 @@ internal sealed class GpuKernels
     private readonly Action<Index1D, ArrayView<float>, ArrayView<int>, ArrayView<float>, int, int, float, float> _ceRow;
     private readonly Action<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<byte>, int, int, int, QuantDType> _dequantMatmul;
     private readonly Action<Index1D, ArrayView<float>, ArrayView<byte>, ArrayView<int>, int, int, QuantDType> _dequantGather;
-    private readonly Action<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<byte>, int, int, int, QuantDType> _dequantMatmulK;
-    private readonly Action<Index1D, ArrayView<float>, ArrayView<byte>, ArrayView<int>, int, QuantDType> _dequantGatherK;
+    private readonly Action<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, int, int, int, QuantDType> _dequantMatmulK;
+    private readonly Action<Index1D, ArrayView<float>, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<byte>, int, QuantDType> _dequantGatherK;
+    private readonly DeviceByteBuffer _iq2xxsGrid, _iq2xsGrid, _iq2sGrid, _iq3xxsGrid, _iq3sGrid, _ksigns;
     private float[]? _rowLossHost;
     private readonly GpuDevice _dev;
 
@@ -65,9 +66,35 @@ internal sealed class GpuKernels
         _ceRow = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<float>, ArrayView<int>, ArrayView<float>, int, int, float, float>(LossKernels.CeRow);
         _dequantMatmul = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<byte>, int, int, int, QuantDType>(QuantMatmulKernels.DequantMatmul);
         _dequantGather = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<float>, ArrayView<byte>, ArrayView<int>, int, int, QuantDType>(QuantMatmulKernels.DequantGather);
-        _dequantMatmulK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<byte>, int, int, int, QuantDType>(QuantMatmulKernels.DequantMatmulK);
-        _dequantGatherK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<float>, ArrayView<byte>, ArrayView<int>, int, QuantDType>(QuantMatmulKernels.DequantGatherK);
+        _dequantMatmulK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, int, int, int, QuantDType>(QuantMatmulKernels.DequantMatmulK);
+        _dequantGatherK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<float>, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<byte>, int, QuantDType>(QuantMatmulKernels.DequantGatherK);
+        _iq2xxsGrid = new DeviceByteBuffer(acc, QuantizationGrids.IQ2XXS_Grid);
+        _iq2xsGrid = new DeviceByteBuffer(acc, QuantizationGrids.IQ2XS_Grid);
+        _iq2sGrid = new DeviceByteBuffer(acc, QuantizationGrids.IQ2S_Grid);
+        _iq3xxsGrid = new DeviceByteBuffer(acc, QuantizationGrids.IQ3XXS_Grid);
+        _iq3sGrid = new DeviceByteBuffer(acc, QuantizationGrids.IQ3S_Grid);
+        _ksigns = new DeviceByteBuffer(acc, QuantizationGrids.KSignsIQ2XS);
     }
+
+    internal void Dispose()
+    {
+        _iq2xxsGrid.Dispose();
+        _iq2xsGrid.Dispose();
+        _iq2sGrid.Dispose();
+        _iq3xxsGrid.Dispose();
+        _iq3sGrid.Dispose();
+        _ksigns.Dispose();
+    }
+
+    private (ArrayView<byte> Grid, ArrayView<byte> Signs) Tables(QuantDType q) => q switch
+    {
+        QuantDType.IQ2_XXS => (_iq2xxsGrid.View, _ksigns.View),
+        QuantDType.IQ2_XS => (_iq2xsGrid.View, _ksigns.View),
+        QuantDType.IQ3_XXS => (_iq3xxsGrid.View, _ksigns.View),
+        QuantDType.IQ2_S => (_iq2sGrid.View, default),
+        QuantDType.IQ3_S => (_iq3sGrid.View, default),
+        _ => (default, default),
+    };
 
     public void AddInPlace(DeviceTensor dst, DeviceTensor src) { Same(dst, src); _add(dst.Length, dst.View, src.View); }
     public void Copy(DeviceTensor dst, DeviceTensor src) { Same(dst, src); _copy(dst.Length, dst.View, src.View); }
@@ -93,7 +120,8 @@ internal sealed class GpuKernels
         int nBlocks = (K + qk - 1) / qk;
         long expect = (long)N * nBlocks * (k ? QuantMatmulKernels.BlockBytesK(q) : QuantMatmulKernels.BlockBytes(q));
         if (w.Length < expect) throw new ArgumentException($"raw {q} weights hold {w.Length} bytes, need {expect} for [{N},{K}].");
-        if (k) _dequantMatmulK(y.Length, y.View, x.View, w.View, K, N, nBlocks, q);
+        (ArrayView<byte> grid, ArrayView<byte> signs) = Tables(q);
+        if (k) _dequantMatmulK(y.Length, y.View, x.View, w.View, grid, signs, K, N, nBlocks, q);
         else _dequantMatmul(y.Length, y.View, x.View, w.View, K, N, nBlocks, q);
     }
 
@@ -112,7 +140,8 @@ internal sealed class GpuKernels
         int nBlocks = (K + qk - 1) / qk;
         long need = (long)x.Rows * nBlocks * (k ? QuantMatmulKernels.BlockBytesK(q) : QuantMatmulKernels.BlockBytes(q));
         if (table.Length < need) throw new ArgumentException($"raw {q} embedding holds {table.Length} bytes, need {need} of table.");
-        if (k) _dequantGatherK(x.Length, x.View, table.View, ids, K, q);
+        (ArrayView<byte> grid, ArrayView<byte> signs) = Tables(q);
+        if (k) _dequantGatherK(x.Length, x.View, table.View, ids, grid, signs, K, q);
         else _dequantGather(x.Length, x.View, table.View, ids, K, nBlocks, q);
     }
 

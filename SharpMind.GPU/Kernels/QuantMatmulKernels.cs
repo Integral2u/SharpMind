@@ -44,7 +44,8 @@ internal static class QuantMatmulKernels
     /// arithmetically instead of reinterpreted.</summary>
     internal static bool IsKQuant(QuantDType q) => BaseK(q) is QuantDType.Q2_K or QuantDType.Q3_K
         or QuantDType.Q4_K or QuantDType.Q5_K or QuantDType.Q6_K or QuantDType.Q8_K
-        or QuantDType.IQ4_XS;
+        or QuantDType.IQ4_XS or QuantDType.IQ2_XXS or QuantDType.IQ2_XS or QuantDType.IQ3_XXS
+        or QuantDType.IQ2_S or QuantDType.IQ3_S;
 
     /// <summary>Little-endian f16 at <paramref name="block"/> -> float. Pure arithmetic, matching
     /// <c>HalfToFloat_Scalar</c>: subnormal (exp5 == 0) is <c>mant · 2^-24</c>, everything in the
@@ -123,6 +124,10 @@ internal static class QuantMatmulKernels
 
     private static int ReadU32(ArrayView<byte> w, long offset)
         => w[offset] | (w[offset + 1] << 8) | (w[offset + 2] << 16) | (w[offset + 3] << 24);
+
+    private static int ReadU16(ArrayView<byte> w, long offset) => w[offset] | (w[offset + 1] << 8);
+
+    private static float IQSign(int signs, int j) => (signs & (1 << j)) == 0 ? 1f : -1f;
 
     /// <summary>Dequantises element <paramref name="t"/> (0..31) of the block at <paramref name="block"/>.
     /// Whitespace-free: all four nibble formats (Q4_0/Q4_1/Q5_0/Q5_1) share the low-nibble/high-nibble
@@ -281,7 +286,12 @@ internal static class QuantMatmulKernels
             QuantDType.Q6_K => 210,
             QuantDType.Q8_K => 292,
             QuantDType.IQ4_XS => 136,
-            _ => throw new NotSupportedException($"GPU inference supports only Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_K/IQ4_XS K-quantized weights, got {q}."),
+            QuantDType.IQ2_XXS => 66,
+            QuantDType.IQ2_XS => 74,
+            QuantDType.IQ3_XXS => 98,
+            QuantDType.IQ2_S => 82,
+            QuantDType.IQ3_S => 110,
+            _ => throw new NotSupportedException($"GPU inference supports only Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_K/IQ K-quantized weights, got {q}."),
         };
     }
 
@@ -295,7 +305,12 @@ internal static class QuantMatmulKernels
         if (q == QuantDType.Q5_K) return 176;
         if (q == QuantDType.Q6_K) return 210;
         if (q == QuantDType.Q8_K) return 292;
-        return 136;   // IQ4_XS
+        if (q == QuantDType.IQ4_XS) return 136;
+        if (q == QuantDType.IQ2_XXS) return 66;
+        if (q == QuantDType.IQ2_XS) return 74;
+        if (q == QuantDType.IQ3_XXS) return 98;
+        if (q == QuantDType.IQ2_S) return 82;
+        return 110;   // IQ3_S
     }
 
     /// <summary>Q8_K's block scale is a little-endian IEEE F32; widen it arithmetically because
@@ -355,7 +370,8 @@ internal static class QuantMatmulKernels
     /// <paramref name="block"/>. One scalar reads exactly what the matching <c>VecDot*K_Scalar</c>
     /// computes for that element — scale batches read once per block by the CPU, per element here,
     /// which is byte-for-byte the same float arithmetic (products are F32, values int→float).</summary>
-    private static float KValue(QuantDType q, ArrayView<byte> w, long block, int pos)
+    private static float KValue(QuantDType q, ArrayView<byte> w, ArrayView<byte> grid,
+        ArrayView<byte> signs, long block, int pos)
     {
         q = BaseK(q);
         if (q == QuantDType.Q2_K)
@@ -421,6 +437,68 @@ internal static class QuantMatmulKernels
             int nib4 = j < 16 ? (w[qsBase + j] & 0x0F) : (w[qsBase + j - 16] >> 4);
             return d * (ls - 32) * Iq4NlValue(nib4);
         }
+        if (q == QuantDType.IQ2_XXS)
+        {
+            float d = ReadHalf(w, block);
+            int ib = pos >> 5, lg = (pos & 31) >> 3, j = pos & 7;
+            uint word = (uint)ReadU32(w, block + 2 + ib * 8 + 4);
+            float db = d * (0.5f + (word >> 28)) * 0.25f;
+            int sg = signs[(int)((word >> (7 * lg)) & 127)];
+            int offset = w[block + 2 + ib * 8 + lg] * 8;
+            return db * grid[offset + j] * IQSign(sg, j);
+        }
+        if (q == QuantDType.IQ2_XS)
+        {
+            float d = ReadHalf(w, block);
+            int ib = pos >> 5, lg = (pos & 31) >> 3, j = pos & 7;
+            int entry = ReadU16(w, block + 2 + (ib * 4 + lg) * 2);
+            int sg = signs[entry >> 9];
+            int offset = (entry & 511) * 8;
+            float db = lg < 2
+                ? d * (0.5f + (w[block + 66 + ib] & 0x0F)) * 0.25f
+                : d * (0.5f + (w[block + 66 + ib] >> 4)) * 0.25f;
+            return db * grid[offset + j] * IQSign(sg, j);
+        }
+        if (q == QuantDType.IQ3_XXS)
+        {
+            float d = ReadHalf(w, block);
+            int ib = pos >> 5, lg = (pos & 31) >> 3, j = pos & 7;
+            uint word = (uint)ReadU32(w, block + 66 + ib * 4);
+            float db = d * (0.5f + (word >> 28)) * 0.5f;
+            int sg = signs[(int)((word >> (7 * lg)) & 127)];
+            int g1 = w[block + 2 + ib * 8 + 2 * lg] * 4;
+            int g2 = w[block + 2 + ib * 8 + 2 * lg + 1] * 4;
+            return j < 4
+                ? db * grid[g1 + j] * IQSign(sg, j)
+                : db * grid[g2 + j - 4] * IQSign(sg, j);
+        }
+        if (q == QuantDType.IQ2_S)
+        {
+            float d = ReadHalf(w, block);
+            int ib = pos >> 5, lg = (pos & 31) >> 3, j = pos & 7;
+            int index = w[block + 2 + ib * 4 + lg]
+                | ((w[block + 66 + ib] << (8 - 2 * lg)) & 0x300);
+            int sg = w[block + 34 + ib * 4 + lg];
+            float db = lg < 2
+                ? d * (0.5f + (w[block + 74 + ib] & 0x0F)) * 0.25f
+                : d * (0.5f + (w[block + 74 + ib] >> 4)) * 0.25f;
+            return db * grid[index * 8 + j] * IQSign(sg, j);
+        }
+        if (q == QuantDType.IQ3_S)
+        {
+            float d = ReadHalf(w, block);
+            int ib = pos >> 5, lg = (pos & 31) >> 3, j = pos & 7;
+            byte scale = w[block + 106 + ib / 2];
+            float db = d * (1 + 2 * ((ib % 2) == 0 ? (scale & 0x0F) : (scale >> 4)));
+            int sg = w[block + 74 + ib * 4 + lg];
+            int g1 = (w[block + 2 + ib * 8 + 2 * lg]
+                | ((w[block + 66 + ib] << (8 - 2 * lg)) & 256)) * 4;
+            int g2 = (w[block + 2 + ib * 8 + 2 * lg + 1]
+                | ((w[block + 66 + ib] << (7 - 2 * lg)) & 256)) * 4;
+            return j < 4
+                ? db * grid[g1 + j] * IQSign(sg, j)
+                : db * grid[g2 + j - 4] * IQSign(sg, j);
+        }
         // Q6_K
         float dAll6 = ReadHalf(w, block + 208);
         int nOff = (pos >> 7) << 7;                                    // 0 or 128
@@ -448,7 +526,8 @@ internal static class QuantMatmulKernels
     /// Used for every K-quant block linear and the weight-tied LM head (raw = embedding, K = Hidden).
     /// </summary>
     public static void DequantMatmulK(Index1D idx, ArrayView<float> y, ArrayView<float> x,
-        ArrayView<byte> w, int K, int N, int nBlocks, QuantDType q)
+        ArrayView<byte> w, ArrayView<byte> grid, ArrayView<byte> signs,
+        int K, int N, int nBlocks, QuantDType q)
     {
         int i = idx / N, o = idx - i * N;
         int startBlock = (o * K) >> 8;
@@ -474,13 +553,13 @@ internal static class QuantMatmulKernels
                         int e1 = (b << 8) + nOff + l - colBlockStart;
                         if (e1 + 32 >= bound)
                         {
-                            acc += (double)x[inBase + e1] * KValue(q, w, block, nOff + l);
+                            acc += (double)x[inBase + e1] * KValue(q, w, grid, signs, block, nOff + l);
                             break;
                         }
-                        acc += (double)x[inBase + e1] * KValue(q, w, block, nOff + l);
-                        acc += (double)x[inBase + e1 + 32] * KValue(q, w, block, nOff + l + 32);
-                        acc += (double)x[inBase + e1 + 64] * KValue(q, w, block, nOff + l + 64);
-                        acc += (double)x[inBase + e1 + 96] * KValue(q, w, block, nOff + l + 96);
+                        acc += (double)x[inBase + e1] * KValue(q, w, grid, signs, block, nOff + l);
+                        acc += (double)x[inBase + e1 + 32] * KValue(q, w, grid, signs, block, nOff + l + 32);
+                        acc += (double)x[inBase + e1 + 64] * KValue(q, w, grid, signs, block, nOff + l + 64);
+                        acc += (double)x[inBase + e1 + 96] * KValue(q, w, grid, signs, block, nOff + l + 96);
                     }
                 }
             }
@@ -496,7 +575,7 @@ internal static class QuantMatmulKernels
                 if (blockEnd <= curStart) continue;
                 int inOfs = b << 8;
                 for (int pos = curStart; pos < blockEnd; pos++)
-                    acc += (double)x[inBase + inOfs + pos - colBlockStart] * KValue(q, w, block, pos);
+                    acc += (double)x[inBase + inOfs + pos - colBlockStart] * KValue(q, w, grid, signs, block, pos);
             }
         }
         y[idx] = (float)acc;
@@ -508,12 +587,12 @@ internal static class QuantMatmulKernels
     /// column the LM head matmul reads. One thread per (row, feature).
     /// </summary>
     public static void DequantGatherK(Index1D idx, ArrayView<float> x, ArrayView<byte> table,
-        ArrayView<int> ids, int cols, QuantDType q)
+        ArrayView<int> ids, ArrayView<byte> grid, ArrayView<byte> signs, int cols, QuantDType q)
     {
         int t = idx / cols, d = idx - t * cols;
         long g = (long)ids[t] * cols + d;
         long block = (g >> 8) * BlockSizeK(q);
         int pos = (int)(g & 255);
-        x[idx] = KValue(q, table, block, pos);
+        x[idx] = KValue(q, table, grid, signs, block, pos);
     }
 }

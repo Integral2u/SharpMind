@@ -855,4 +855,120 @@ public sealed class GpuQuantMatmulTests
     {
         Assert.Contains(QuantDType.F16, GpuInferenceEngine.SupportedDtypes);
     }
+
+    private static int IQ23BlockBytes(QuantDType q) => q switch
+    {
+        QuantDType.IQ2_XXS => 66,
+        QuantDType.IQ2_XS => 74,
+        QuantDType.IQ3_XXS => 98,
+        QuantDType.IQ2_S => 82,
+        QuantDType.IQ3_S => 110,
+        _ => throw new InvalidOperationException($"not an IQ2/IQ3 format: {q}"),
+    };
+
+    private static byte[] RandomIQ23(QuantDType q, int rows, int cols, Random rng)
+    {
+        int blockBytes = IQ23BlockBytes(q);
+        int blocks = rows * cols / QK_K;
+        var raw = new byte[blocks * blockBytes];
+        for (int b = 0; b < blocks; b++)
+        {
+            int o = b * blockBytes;
+            raw[o] = 0x00;
+            raw[o + 1] = 0x3C;   // fp16 1.0 super-scale
+            for (int j = 2; j < blockBytes; j++) raw[o + j] = (byte)rng.Next(0, 256);
+        }
+        return raw;
+    }
+
+    [Theory]
+    [InlineData(QuantDType.IQ2_XXS)]
+    [InlineData(QuantDType.IQ2_XS)]
+    [InlineData(QuantDType.IQ3_XXS)]
+    [InlineData(QuantDType.IQ2_S)]
+    [InlineData(QuantDType.IQ3_S)]
+    public unsafe void IQ23Matmul_AgreesWithVecDotScalar(QuantDType q)
+    {
+        int M = 4, K = 256, N = 32;
+        var rnd = new Random(81 + (int)q);
+        byte[] raw = RandomIQ23(q, N, K, rnd);
+        var x = new float[M * K];
+        for (int i = 0; i < x.Length; i++) x[i] = (float)(rnd.NextDouble() * 2 - 1) * 0.5f;
+
+        var want = new float[M * N];
+        fixed (float* px = x)
+        fixed (byte* praw = raw)
+            for (int i = 0; i < M; i++)
+                for (int o = 0; o < N; o++)
+                    want[i * N + o] = q switch
+                    {
+                        QuantDType.IQ2_XXS => QuantizationKernels.VecDotIQ2_XXS_Scalar(px + i * K, praw, o, K),
+                        QuantDType.IQ2_XS => QuantizationKernels.VecDotIQ2_XS_Scalar(px + i * K, praw, o, K),
+                        QuantDType.IQ3_XXS => QuantizationKernels.VecDotIQ3_XXS_Scalar(px + i * K, praw, o, K),
+                        QuantDType.IQ2_S => QuantizationKernels.VecDotIQ2_S_Scalar(px + i * K, praw, o, K),
+                        _ => QuantizationKernels.VecDotIQ3_S_Scalar(px + i * K, praw, o, K),
+                    };
+
+        using var xb = new DeviceBuffer(Dev, M, K);
+        using var yb = new DeviceBuffer(Dev, M, N);
+        using var wb = new DeviceByteBuffer(Dev.Accelerator, raw);
+        xb.Tensor.Upload(x);
+        Dev.Kernels.DequantMatmul(yb.Tensor, xb.Tensor, wb, K, N, q);
+        var got = yb.Tensor.ToArray();
+
+        GpuTestDevice.AssertClose(want, got, 1e-4, $"{q} matmul vs CPU scalar");
+    }
+
+    [Theory]
+    [InlineData(QuantDType.IQ2_XXS)]
+    [InlineData(QuantDType.IQ2_XS)]
+    [InlineData(QuantDType.IQ3_XXS)]
+    [InlineData(QuantDType.IQ2_S)]
+    [InlineData(QuantDType.IQ3_S)]
+    public void IQ23Gather_AgreesWithReadScalar(QuantDType q)
+    {
+        int V = 8, K = 256;
+        var rnd = new Random(91 + (int)q);
+        byte[] raw = RandomIQ23(q, V, K, rnd);
+
+        var decoded = new float[V * K];
+        using (var ms = new MemoryStream(raw))
+        using (var reader = new BinaryReader(ms))
+        {
+            switch (q)
+            {
+                case QuantDType.IQ2_XXS: QuantizationKernels.ReadIQ2_XXS_Scalar(reader, decoded, decoded.Length); break;
+                case QuantDType.IQ2_XS: QuantizationKernels.ReadIQ2_XS_Scalar(reader, decoded, decoded.Length); break;
+                case QuantDType.IQ3_XXS: QuantizationKernels.ReadIQ3_XXS_Scalar(reader, decoded, decoded.Length); break;
+                case QuantDType.IQ2_S: QuantizationKernels.ReadIQ2_S_Scalar(reader, decoded, decoded.Length); break;
+                default: QuantizationKernels.ReadIQ3_S_Scalar(reader, decoded, decoded.Length); break;
+            }
+        }
+
+        var ids = new int[] { 3, 7, 0, 5 };
+        int M = ids.Length;
+        var want = new float[M * K];
+        for (int i = 0; i < M; i++)
+            for (int d = 0; d < K; d++)
+                want[i * K + d] = decoded[ids[i] * K + d];
+
+        using var xb = new DeviceBuffer(Dev, M, K);
+        using var tb = new DeviceByteBuffer(Dev.Accelerator, raw);
+        using var idsDev = Dev.UploadInts(ids);
+        Dev.Kernels.DequantGather(xb.Tensor, tb, idsDev.View, K, q);
+        var got = xb.Tensor.ToArray();
+
+        GpuTestDevice.AssertClose(want, got, 1e-4, $"{q} gather vs CPU read");
+    }
+
+    [Theory]
+    [InlineData(QuantDType.IQ2_XXS)]
+    [InlineData(QuantDType.IQ2_XS)]
+    [InlineData(QuantDType.IQ3_XXS)]
+    [InlineData(QuantDType.IQ2_S)]
+    [InlineData(QuantDType.IQ3_S)]
+    public void IQ23_IsReportedAsOnDevice(QuantDType q)
+    {
+        Assert.Contains(q, GpuInferenceEngine.SupportedDtypes);
+    }
 }

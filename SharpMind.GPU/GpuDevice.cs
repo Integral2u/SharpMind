@@ -255,6 +255,7 @@ public sealed class GpuDevice : IDisposable
         if (_disposed) return;
         _disposed = true;
         if (_cublas != IntPtr.Zero) Cublas.Destroy(_cublas);
+        Kernels.Dispose();
         Accelerator.Dispose();
         _context.Dispose();
     }
