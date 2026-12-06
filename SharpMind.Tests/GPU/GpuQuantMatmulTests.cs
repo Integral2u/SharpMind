@@ -491,4 +491,79 @@ public sealed class GpuQuantMatmulTests
 
         GpuTestDevice.AssertClose(want, got, 2e-5, $"{q} DequantGatherK vs CPU block decode");
     }
+
+    private static byte[] ToBF16(ReadOnlySpan<float> values)
+    {
+        var raw = new byte[values.Length * 2];
+        for (int i = 0; i < values.Length; i++)
+        {
+            ushort bf = (ushort)(BitConverter.SingleToInt32Bits(values[i]) >> 16);
+            raw[i * 2] = (byte)bf;
+            raw[i * 2 + 1] = (byte)(bf >> 8);
+        }
+        return raw;
+    }
+
+    [Fact]
+    public unsafe void BF16Matmul_AgreesWithVecDotScalar()
+    {
+        int M = 4, K = 128, N = 96;
+        var rnd = new Random(31);
+        var w = new float[N * K];
+        for (int i = 0; i < w.Length; i++) w[i] = (float)(rnd.NextDouble() * 2 - 1) * 0.5f;
+        byte[] raw = ToBF16(w);
+        var x = new float[M * K];
+        for (int i = 0; i < x.Length; i++) x[i] = (float)(rnd.NextDouble() * 2 - 1) * 0.5f;
+
+        var want = new float[M * N];
+        fixed (float* px = x)
+        fixed (byte* praw = raw)
+            for (int i = 0; i < M; i++)
+                for (int o = 0; o < N; o++)
+                    want[i * N + o] = QuantizationKernels.VecDotBF16_Scalar(px + i * K, praw, o, K);
+
+        using var xb = new DeviceBuffer(Dev, M, K);
+        using var yb = new DeviceBuffer(Dev, M, N);
+        using var wb = new DeviceByteBuffer(Dev.Accelerator, raw);
+        xb.Tensor.Upload(x);
+        Dev.Kernels.DequantMatmul(yb.Tensor, xb.Tensor, wb, K, N, QuantDType.BF16);
+        var got = yb.Tensor.ToArray();
+
+        GpuTestDevice.AssertClose(want, got, 1e-5, "BF16Matmul vs VecDotBF16_Scalar");
+    }
+
+    [Fact]
+    public void BF16Gather_AgreesWithBlockDecode()
+    {
+        int V = 64, K = 128;
+        var rnd = new Random(32);
+        var emb = new float[V * K];
+        for (int i = 0; i < emb.Length; i++) emb[i] = (float)(rnd.NextDouble() * 2 - 1) * 0.5f;
+        byte[] raw = ToBF16(emb);
+
+        var ids = new int[] { 3, 40, 9, 1, 63 };
+        int M = ids.Length;
+        var want = new float[M * K];
+        for (int i = 0; i < M; i++)
+            for (int d = 0; d < K; d++)
+            {
+                long g = (long)ids[i] * K + d;
+                ushort bits = (ushort)(raw[g * 2] | (raw[g * 2 + 1] << 8));
+                want[i * K + d] = QuantizationKernels.Bf16ToFloat(bits);
+            }
+
+        using var xb = new DeviceBuffer(Dev, M, K);
+        using var tb = new DeviceByteBuffer(Dev.Accelerator, raw);
+        using var idsDev = Dev.UploadInts(ids);
+        Dev.Kernels.DequantGather(xb.Tensor, tb, idsDev.View, K, QuantDType.BF16);
+        var got = xb.Tensor.ToArray();
+
+        GpuTestDevice.AssertClose(want, got, 1e-5, "BF16Gather vs BF16 block decode");
+    }
+
+    [Fact]
+    public void BF16_IsReportedAsOnDevice()
+    {
+        Assert.Contains(QuantDType.BF16, GpuInferenceEngine.SupportedDtypes);
+    }
 }

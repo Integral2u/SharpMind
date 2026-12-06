@@ -63,6 +63,21 @@ internal static class QuantMatmulKernels
         return sign * res;
     }
 
+    /// <summary>BF16 is the top 16 bits of an IEEE float; the device has no bit-reinterpret
+    /// intrinsic, so widen it arithmetically instead of reloading the float.</summary>
+    private static float ReadBF16(ArrayView<byte> w, long offset)
+    {
+        ushort v = (ushort)(w[offset] | (w[offset + 1] << 8));
+        int exp = (v >> 7) & 0xFF;
+        int mant = v & 0x7F;
+        float sign = (v & 0x8000) != 0 ? -1f : 1f;
+        if (exp == 0)
+            return mant == 0 ? 0f : sign * ((float)mant / 128f) * 1.17549435e-38f;
+        if (exp == 255)
+            return 0f;   // real weights are finite; inf/NaN are not valid weights
+        return sign * (1f + (float)mant / 128f) * XMath.Exp2(exp - 127);
+    }
+
     /// <summary>Block size in raw bytes for the block quants this engine runs on the device.</summary>
     internal static int BlockBytes(QuantDType q) => q switch
     {
@@ -71,7 +86,8 @@ internal static class QuantMatmulKernels
         QuantDType.Q4_1 => 20,
         QuantDType.Q5_0 => 22,
         QuantDType.Q5_1 => 24,
-        _ => throw new NotSupportedException($"GPU inference supports only Q8_0/Q4_0/Q4_1/Q5_0/Q5_1 quantized weights, got {q}."),
+        QuantDType.BF16 => 64,
+        _ => throw new NotSupportedException($"GPU inference supports only BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1 quantized weights, got {q}."),
     };
 
     /// <summary>Throw-free <see cref="BlockBytes"/> for use inside device kernels (ILGPU rejects
@@ -80,7 +96,8 @@ internal static class QuantMatmulKernels
     private static int BlockSize(QuantDType q) => q == QuantDType.Q8_0 ? 34
         : q == QuantDType.Q4_0 ? 18
         : q == QuantDType.Q4_1 ? 20
-        : q == QuantDType.Q5_0 ? 22 : 24;
+        : q == QuantDType.Q5_0 ? 22
+        : q == QuantDType.Q5_1 ? 24 : 64;   // BF16: 32 elements * 2 bytes
 
     /// <summary>Q8_0 stores quantized values as two's-complement sbyte; reinterpret the raw byte.</summary>
     private static int ToSByte(byte b) => b < 128 ? (int)b : b - 256;
@@ -121,6 +138,19 @@ internal static class QuantMatmulKernels
         int i = idx / N, o = idx - i * N;
         int inRow = i * K;
         double acc = 0;
+        if (q == QuantDType.BF16)
+        {
+            for (int b = 0; b < nBlocks; b++)
+            {
+                long bf16Block = (long)o * nBlocks * blockBytes + (long)b * blockBytes;
+                int inBaseBf = b * QK;
+                int endBf = inBaseBf + QK < K ? QK : K - inBaseBf;
+                for (int t = 0; t < endBf; t++)
+                    acc += (double)x[inRow + inBaseBf + t] * ReadBF16(w, bf16Block + t * 2);
+            }
+            y[idx] = (float)acc;
+            return;
+        }
         for (int b = 0; b < nBlocks; b++)
         {
             long block = (long)o * nBlocks * blockBytes + (long)b * blockBytes;
@@ -153,10 +183,15 @@ internal static class QuantMatmulKernels
         int token = ids[t];
         int b = d / QK;
         long block = (long)token * nBlocks * blockBytes + (long)b * blockBytes;
+        int tq = d - b * QK;
+        if (q == QuantDType.BF16)
+        {
+            x[idx] = ReadBF16(table, block + tq * 2);
+            return;
+        }
         float scale = ReadHalf(table, block);
         float m = hasMin ? ReadHalf(table, block + minOff) : 0f;
         int qh = hasQh ? ReadU32(table, block + qhOff) : 0;
-        int tq = d - b * QK;
         x[idx] = Decode(q, table, block, tq, scale, m, qh, nibOff);
     }
 

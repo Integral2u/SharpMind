@@ -357,7 +357,8 @@ public sealed class GpuInferenceEngine : IInferenceEngine
     /// </summary>
     public static readonly IReadOnlySet<QuantDType> SupportedDtypes = new HashSet<QuantDType>
     {
-        QuantDType.F32, QuantDType.Q8_0, QuantDType.Q4_0, QuantDType.Q4_1, QuantDType.Q5_0, QuantDType.Q5_1,
+        QuantDType.F32, QuantDType.BF16,
+        QuantDType.Q8_0, QuantDType.Q4_0, QuantDType.Q4_1, QuantDType.Q5_0, QuantDType.Q5_1,
         QuantDType.Q2_K, QuantDType.Q3_K, QuantDType.Q4_K, QuantDType.Q5_K, QuantDType.Q6_K,
     };
 
@@ -372,8 +373,11 @@ public sealed class GpuInferenceEngine : IInferenceEngine
     /// K-quant kernels would mis-index it. Those tensors use the host layer, which
     /// pads the input row instead.
     /// </summary>
-    private static bool NeedsHostDequant(int rowLength, QuantDType dtype)
+    internal static bool NeedsHostDequant(int rowLength, QuantDType dtype)
     {
+        if (dtype == QuantDType.BF16)
+            return rowLength % Kernels.QuantMatmulKernels.QK != 0;
+
         int block = QuantizationOps.GetBlockSize(dtype);
         return block == 256 && rowLength % block != 0;
     }
