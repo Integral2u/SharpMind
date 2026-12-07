@@ -177,7 +177,13 @@ public sealed class CalibrationRunner
             await ChatAsync(baseUrl, request.ModelId, "Hello", 8, null, ct);
 
             var quality = await ChatAsync(baseUrl, request.ModelId, QualityPrompts[0], request.MaxTokens, null, ct);
-            var throughput = await ChatAsync(baseUrl, request.ModelId, QualityPrompts[1], request.MaxTokens, null, ct);
+
+            // A single 48-token sample is noisy enough to flip Paged and Standard
+            // between runs. Take the median of three throughput runs.
+            var throughputRuns = new List<ChatResult>();
+            for (int i = 0; i < 3; i++)
+                throughputRuns.Add(await ChatAsync(baseUrl, request.ModelId, ThroughputPrompt, request.MaxTokens, null, ct));
+
             var tool = await ChatAsync(baseUrl, request.ModelId, ToolPrompt, 64, BuildToolSchema(), ct);
 
             long rss = GetRss(process);
@@ -187,6 +193,8 @@ public sealed class CalibrationRunner
             bool toolPass = string.Equals(tool.ToolName, "get_weather", StringComparison.Ordinal)
                 && (tool.ToolArguments?.Contains("Auckland", StringComparison.OrdinalIgnoreCase) ?? false);
 
+            double[] throughputValues = throughputRuns.Select(TokensPerSecond).OrderBy(value => value).ToArray();
+            double[] latencies = throughputRuns.Select(r => r.ElapsedMs).Append(quality.ElapsedMs).OrderBy(value => value).ToArray();
             var sample = new CalibrationSample(
                 candidate.Generator,
                 candidate.KvCache,
@@ -196,14 +204,14 @@ public sealed class CalibrationRunner
                 Loaded: true,
                 Error: null,
                 ColdStartSeconds: coldStart,
-                CompletionTokens: throughput.CompletionTokens,
-                TokensPerSecond: TokensPerSecond(throughput),
-                MedianLatencyMs: (quality.ElapsedMs + throughput.ElapsedMs) / 2.0,
-                P95LatencyMs: Math.Max(quality.ElapsedMs, throughput.ElapsedMs),
+                CompletionTokens: throughputRuns[^1].CompletionTokens,
+                TokensPerSecond: Percentile(throughputValues, 0.50),
+                MedianLatencyMs: Percentile(latencies, 0.50),
+                P95LatencyMs: Percentile(latencies, 0.95),
                 RssBytes: rss,
                 ToolCallPass: toolPass,
                 QualityPass: qualityPass,
-                SuccessCount: 1,
+                SuccessCount: 3,
                 RejectedCount: 0,
                 SampleText: Truncate(quality.Content, 400));
 
