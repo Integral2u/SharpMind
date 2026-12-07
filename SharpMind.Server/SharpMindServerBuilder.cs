@@ -127,6 +127,13 @@ public sealed class SharpMindServerOptions
     public HostedKvCache KvCache { get; set; } = HostedKvCache.Standard;
 
     /// <summary>
+    /// Optional JSON file with the per-tier model catalog: models, limits,
+    /// defaults, low/medium/max presets and TTS voices. When empty, the catalog
+    /// endpoint returns no models. Set via --catalog CLI flag.
+    /// </summary>
+    public string? CatalogPath { get; set; }
+
+    /// <summary>
     /// Optional bearer/API key. When set, the destructive operational
     /// endpoints (<c>POST /v1/shutdown</c>, <c>DELETE /v1/models/{model}</c>)
     /// require it (<c>Authorization: Bearer &lt;key&gt;</c> or
@@ -182,7 +189,18 @@ public static class SharpMindServerExtensions
         // Hosted-inference availability contract. The null implementation keeps
         // every feature unavailable without throwing until a real scheduler is
         // registered; Studio can poll from day one. TryAdd lets a host override.
-        services.TryAddSingleton<IFeatureService, NullFeatureService>();
+        // A configured catalog file adds models/settings/voices without making
+        // any feature live.
+        if (!string.IsNullOrWhiteSpace(options.CatalogPath))
+        {
+            var catalog = new FileFeatureCatalog(options.CatalogPath);
+            services.TryAddSingleton<IFeatureService>(
+                _ => new CatalogFeatureService(new NullFeatureService(), catalog));
+        }
+        else
+        {
+            services.TryAddSingleton<IFeatureService, NullFeatureService>();
+        }
         // Batched chat bounds itself by the batcher's row count, so the admission
         // gate must be wide enough to let a full batch in at once. With chat
         // batching off this is the old per-request concurrency cap.

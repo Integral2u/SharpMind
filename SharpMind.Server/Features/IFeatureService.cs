@@ -21,4 +21,10 @@ public interface IFeatureService
 
     /// <summary>Token and concurrency usage for the user.</summary>
     Task<InferenceQuota> GetUsageAsync(string? userId, CancellationToken ct = default);
+
+    /// <summary>
+    /// Models, per-tier availability, defaults, presets and TTS voices Studio
+    /// uses to build the SharpMind provider. Empty when no catalog is configured.
+    /// </summary>
+    Task<ModelCatalogResponse> GetCatalogAsync(string? userId, CancellationToken ct = default);
 }

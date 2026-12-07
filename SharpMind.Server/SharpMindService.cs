@@ -263,6 +263,23 @@ public sealed class SharpMindService : IAsyncDisposable
         app.MapGet("/v1/usage", async (string? userId, CancellationToken ct) =>
             Results.Ok(await featureService.GetUsageAsync(userId, ct)));
 
+        // Per-tier model catalog: availability, limits, defaults, low/medium/max
+        // presets and TTS voices. Studio filters by the user's entitlement tier.
+        app.MapGet("/v1/catalog", async (string? userId, CancellationToken ct) =>
+            Results.Ok(await featureService.GetCatalogAsync(userId, ct)));
+
+        app.MapGet("/v1/catalog/{model}", async (string model, string? userId, CancellationToken ct) =>
+        {
+            var catalog = await featureService.GetCatalogAsync(userId, ct);
+            var entry = catalog.Models.FirstOrDefault(entry =>
+                string.Equals(entry.Id, model, StringComparison.OrdinalIgnoreCase));
+            return entry is null
+                ? Results.Json(
+                    new { error = new { message = $"Model '{model}' is not in the catalog.", type = "not_found" } },
+                    statusCode: 404)
+                : Results.Ok(entry);
+        });
+
         // Operational extension (not part of the OpenAI spec). Schedules a
         // graceful stop after the response is written, so in-flight requests
         // can drain. Gated by API key when one is configured — an unauthenticated

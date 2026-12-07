@@ -77,6 +77,9 @@ for (int i = 0; i < cliArgs.Length; i++)
         case "--models-dir" when i + 1 < cliArgs.Length:
             options.ModelsDir = cliArgs[++i];
             break;
+        case "--catalog" when i + 1 < cliArgs.Length:
+            options.CatalogPath = cliArgs[++i];
+            break;
         case "--host" when i + 1 < cliArgs.Length:
             options.Host = cliArgs[++i];
             break;
@@ -877,6 +880,9 @@ static void PrintUsage()
       --models-dir, --models <path>
                             Directory containing .gguf model files
                             Default: ~/SharpMind/Models
+      --catalog <path>      JSON model catalog: per-tier models, limits,
+                            low/medium/max presets and TTS voices.
+                            Served at /v1/catalog.
       --host <host>         Hostname or IP to bind to (default: localhost)
       --port <port>         HTTP port to listen on (default: 11435)
       --model <names>       Model(s) to load (comma-separated for multiple)
