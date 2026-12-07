@@ -8,10 +8,16 @@ namespace SharpMind.Model.Asr;
 /// <summary>
 /// Native CPU runtime for NVIDIA's cache-aware FastConformer-RNNT (Nemotron 3.5
 /// ASR). The frontend uses the checkpoint's own mel filterbank; the encoder is
-/// 24 conformer blocks with [56,13] chunked-limited attention and causal
-/// pre-encode/depthwise convolutions; the decoder is a 2-layer LSTM predictor
-/// plus a 640-wide joint network. The model's language prompt is a 128-way
-/// one-hot fed through the prompt_kernel MLP before the RNNT joint.
+/// 24 conformer blocks with the chunked-limited attention context stored in the
+/// file (56 left / 3 right frames) and causal pre-encode/depthwise convolutions;
+/// the decoder is a 2-layer LSTM predictor plus a 640-wide joint network. The
+/// model's language prompt is a 128-way one-hot fed through the prompt_kernel
+/// MLP before the RNNT joint.
+/// <para>
+/// Audio longer than the positional table is transcribed in overlapping 240 s
+/// windows and merged. Silence is not gated, so a long silent stretch can
+/// produce spurious words — the same behaviour as the reference model.
+/// </para>
 /// </summary>
 public sealed class NemotronAsrRuntime : IAsrRuntime
 {
