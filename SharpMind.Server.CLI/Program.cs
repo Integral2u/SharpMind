@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using SharpMind.Inference;
 using SharpMind.Server;
+using SharpMind.Server.Calibration;
 
 // ── Parse args (shared by both modes) ─────────────────────────────────
 var cliArgs = Environment.GetCommandLineArgs().Skip(1).ToArray();
@@ -11,6 +12,13 @@ var modelArgs = new List<string>();
 bool serviceMode = false;
 bool stopMode = false;
 bool noCli = false;
+bool calibrateMode = false;
+string? calibrateOutput = null;
+string? calibrateReportUrl = null;
+string? calibrateReportToken = null;
+string profileProvider = "unknown";
+string profileInstance = "unknown";
+string profileGpu = "none";
 
 for (int i = 0; i < cliArgs.Length; i++)
 {
@@ -24,6 +32,27 @@ for (int i = 0; i < cliArgs.Length; i++)
             break;
         case "--nocli":
             noCli = true;
+            break;
+        case "--calibrate":
+            calibrateMode = true;
+            break;
+        case "--calibrate-output" when i + 1 < cliArgs.Length:
+            calibrateOutput = cliArgs[++i];
+            break;
+        case "--calibrate-report-url" when i + 1 < cliArgs.Length:
+            calibrateReportUrl = cliArgs[++i];
+            break;
+        case "--calibrate-report-token" when i + 1 < cliArgs.Length:
+            calibrateReportToken = cliArgs[++i];
+            break;
+        case "--profile-provider" when i + 1 < cliArgs.Length:
+            profileProvider = cliArgs[++i];
+            break;
+        case "--profile-instance" when i + 1 < cliArgs.Length:
+            profileInstance = cliArgs[++i];
+            break;
+        case "--profile-gpu" when i + 1 < cliArgs.Length:
+            profileGpu = cliArgs[++i];
             break;
         case "--no-files":
             options.DisableFileIO = true;
@@ -107,6 +136,40 @@ for (int i = 0; i < cliArgs.Length; i++)
             if (!serviceMode) PrintUsage();
             return;
     }
+}
+
+if (calibrateMode)
+{
+    if (modelArgs.Count == 0)
+    {
+        Console.Error.WriteLine("[calibrate] --calibrate requires --model <id>");
+        Environment.ExitCode = 1;
+        return;
+    }
+
+    string requestedModel = modelArgs[0];
+    string modelPath = Path.IsPathRooted(requestedModel)
+        ? requestedModel
+        : Path.Combine(options.ResolvedModelsDir, requestedModel);
+    var request = new CalibrationRequest(
+        ModelsDir: options.ResolvedModelsDir,
+        ModelId: Path.GetFileName(requestedModel),
+        ModelPath: modelPath,
+        Provider: profileProvider,
+        InstanceType: profileInstance,
+        Gpu: profileGpu,
+        OutputPath: calibrateOutput,
+        ReportUrl: calibrateReportUrl,
+        ReportToken: calibrateReportToken);
+
+    using var calibrationCts = new CancellationTokenSource();
+    Console.CancelKeyPress += (_, e) =>
+    {
+        e.Cancel = true;
+        calibrationCts.Cancel();
+    };
+    Environment.ExitCode = await new CalibrationRunner().RunAsync(request, calibrationCts.Token);
+    return;
 }
 
 if (serviceMode)
@@ -802,6 +865,19 @@ static void PrintUsage()
       --host <host>         Hostname or IP to bind to (default: localhost)
       --port <port>         HTTP port to listen on (default: 11435)
       --model <names>       Model(s) to load (comma-separated for multiple)
+      --calibrate           Measure this host and model, write a reusable
+                            profile, and exit. Spawns a child server for each
+                            cache and concurrency candidate; never measures a
+                            different machine.
+      --profile-provider <name>
+      --profile-instance <name>
+      --profile-gpu <name>  Labels stored in the profile key (default unknown).
+      --calibrate-output <path>
+                            Write the profile JSON here.
+      --calibrate-report-url <url>
+                            POST the profile JSON to the director.
+      --calibrate-report-token <token>
+                            Bearer token for the report.
       --stop                Shut down a running service and exit
       --nocli               Process args and exit without interactive REPL
                             (default: shut down service we started on exit)
