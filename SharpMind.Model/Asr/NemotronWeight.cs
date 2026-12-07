@@ -17,21 +17,25 @@ internal sealed class NemotronWeight
 {
     private readonly float[]? _values;
     private readonly byte[]? _blocks;
+    private readonly Q8_0WideWeights? _wide;
 
-    private NemotronWeight(int inDim, int outDim, float[]? values, byte[]? blocks)
+    private NemotronWeight(int inDim, int outDim, float[]? values, byte[]? blocks, Q8_0WideWeights? wide)
     {
         InDim = inDim;
         OutDim = outDim;
         _values = values;
         _blocks = blocks;
+        _wide = wide;
     }
 
     public int InDim { get; }
     public int OutDim { get; }
-    public bool IsQuantized => _blocks is not null;
+    public bool IsQuantized => _blocks is not null || _wide is not null;
 
-    /// <summary>Bytes actually retained (float copy or Q8_0 blocks).</summary>
-    public long ByteSize => _values is not null ? _values.Length * 4L : _blocks!.Length;
+    /// <summary>Bytes actually retained (float copy, Q8_0 blocks, or the wide repack).</summary>
+    public long ByteSize => _values is not null ? _values.Length * 4L : _blocks?.Length ?? RepackBytes;
+
+    private long RepackBytes => _wide is null ? 0 : (long)(OutDim / Q8_0WideWeights.RowsPerGroup) * (InDim / 32) * 272;
 
     private static bool IsArm64 => RuntimeInformation.ProcessArchitecture == Architecture.Arm64;
 
@@ -49,9 +53,19 @@ internal sealed class NemotronWeight
         int inDim = info.Shape[0];
         int outDim = info.Shape[1];
         if (SupportsQ8 && info.Dtype == QuantDType.Q8_0)
-            return new NemotronWeight(inDim, outDim, null, raw);
+        {
+            // The wide integer layout keeps every chunk from re-dequantising
+            // the weights; it needs whole 8-row groups, so a tail keeps raw.
+            if (outDim % Q8_0WideWeights.RowsPerGroup == 0 &&
+                Q8_0WideWeights.IsSupported(inDim, outDim))
+            {
+                Q8_0WideWeights? wide = Q8_0WideWeights.TryCreate(raw, inDim, outDim, keepSource: false);
+                if (wide is not null) return new NemotronWeight(inDim, outDim, null, null, wide);
+            }
+            return new NemotronWeight(inDim, outDim, null, raw, null);
+        }
 
-        return new NemotronWeight(inDim, outDim, reader.Dequantize(raw, info), null);
+        return new NemotronWeight(inDim, outDim, reader.Dequantize(raw, info), null, null);
     }
 
     /// <summary>Test/fallback construction from a row-major [outDim, inDim] float copy.</summary>
@@ -60,7 +74,7 @@ internal sealed class NemotronWeight
         ArgumentNullException.ThrowIfNull(values);
         if (values.Length != (long)inDim * outDim)
             throw new ArgumentException($"Expected {inDim * (long)outDim} values, got {values.Length}.", nameof(values));
-        return new NemotronWeight(inDim, outDim, values, null);
+        return new NemotronWeight(inDim, outDim, values, null, null);
     }
 
     /// <summary>Test construction from raw Q8_0 blocks (34 bytes per 32 values).</summary>
@@ -72,13 +86,24 @@ internal sealed class NemotronWeight
         long expected = (long)outDim * (inDim / 32) * 34;
         if (blocks.Length != expected)
             throw new ArgumentException($"Expected {expected} block bytes, got {blocks.Length}.", nameof(blocks));
-        return new NemotronWeight(inDim, outDim, null, blocks);
+        return new NemotronWeight(inDim, outDim, null, blocks, null);
     }
 
     /// <summary>y[r, o] = bias[o] + sum_i x[xOffset + r*InDim + i] * W[o, i].</summary>
     public void Multiply(float[] x, int xOffset, int rows, float[]? bias, float[] y)
     {
         if (rows <= 0) return;
+        if (_wide is not null)
+        {
+            unsafe
+            {
+                fixed (float* px = x)
+                fixed (float* py = y)
+                    _wide.MatMul(px + xOffset, py, rows);
+            }
+            AddBias(y, rows, OutDim, bias);
+            return;
+        }
         if (_blocks is not null)
         {
             unsafe
@@ -94,6 +119,9 @@ internal sealed class NemotronWeight
 
         MultiplyFloat(_values!, x, xOffset, rows, InDim, OutDim, bias, y);
     }
+
+    /// <summary>Releases a wide repack's budget reservation (no-op for float/raw weights).</summary>
+    public void Dispose() => _wide?.Dispose();
 
     private static void AddBias(float[] y, int rows, int outDim, float[]? bias)
     {

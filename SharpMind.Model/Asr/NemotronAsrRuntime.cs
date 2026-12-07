@@ -165,19 +165,89 @@ public sealed class NemotronAsrRuntime : IAsrRuntime
     private string TranscribeWindow(ReadOnlySpan<float> samples, string language,
         int maxNewTokens, CancellationToken cancellationToken)
     {
+        (float[] prompted, int frames) = Prepare(samples, language, cancellationToken);
+        if (frames == 0) return "";
+        int[] tokens = Decode(prompted, frames, maxNewTokens, cancellationToken);
+        return Detokenize(tokens);
+    }
+
+    /// <summary>
+    /// Transcribes with per-word spans. Windows of long audio are offset into
+    /// stream time and their overlapping words are de-duplicated.
+    /// </summary>
+    public (string Text, IReadOnlyList<NemotronWord> Words) TranscribeWithWords(
+        ReadOnlySpan<float> samples, string language = "English", int maxNewTokens = 256,
+        CancellationToken cancellationToken = default)
+    {
+        if (samples.Length == 0) return ("", []);
+
+        int window = LongFormWindowSeconds * _cfg.SampleRate;
+        if (samples.Length <= window)
+            return DecodeWindowWithWords(samples, language, maxNewTokens, cancellationToken, 0);
+
+        var words = new List<NemotronWord>();
+        var parts = new List<string>();
+        foreach ((int start, int length) in PlanWindows(samples.Length, window, LongFormOverlapSeconds * _cfg.SampleRate))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            (string text, IReadOnlyList<NemotronWord> windowWords) = DecodeWindowWithWords(
+                samples.Slice(start, length), language, maxNewTokens, cancellationToken,
+                start / (double)_cfg.SampleRate);
+            parts.Add(text);
+            foreach (NemotronWord word in windowWords)
+            {
+                // The same speech in the overlap is decoded twice; keep the
+                // first copy when the text and time agree.
+                if (words.Count > 0)
+                {
+                    NemotronWord previous = words[^1];
+                    if (string.Equals(previous.Text, word.Text, StringComparison.OrdinalIgnoreCase) &&
+                        Math.Abs(previous.StartSeconds - word.StartSeconds) < 0.5)
+                        continue;
+                }
+                words.Add(word);
+            }
+        }
+        return (Lfm3AudioRuntime.MergeTranscripts(parts), words);
+    }
+
+    private (string Text, IReadOnlyList<NemotronWord> Words) DecodeWindowWithWords(
+        ReadOnlySpan<float> samples, string language, int maxNewTokens,
+        CancellationToken cancellationToken, double offsetSeconds)
+    {
+        (float[] prompted, int frames) = Prepare(samples, language, cancellationToken);
+        if (frames == 0) return ("", []);
+
+        var tokenFrames = new List<int>();
+        int[] tokens = Decode(prompted, frames, maxNewTokens, cancellationToken, tokenFrames);
+        List<NemotronWord> words = NemotronWordBuilder.Build(
+            tokens, tokenFrames, _cfg.Vocab, SecondsPerFrame);
+        if (offsetSeconds > 0)
+            for (int i = 0; i < words.Count; i++)
+            {
+                NemotronWord word = words[i];
+                words[i] = new NemotronWord(
+                    word.Text, word.StartSeconds + offsetSeconds, word.EndSeconds + offsetSeconds);
+            }
+        return (Detokenize(tokens), words);
+    }
+
+    private (float[] Prompted, int Frames) Prepare(ReadOnlySpan<float> samples, string language,
+        CancellationToken cancellationToken)
+    {
         float[] mel = NemotronMel.Compute(samples, _cfg.MelOptions, _melFilterbank);
-        if (mel.Length == 0) return "";
+        if (mel.Length == 0) return ([], 0);
         int melFrames = mel.Length / _cfg.NumMels;
 
         float[] encoded = Encode(mel, melFrames, cancellationToken);
         int encFrames = encoded.Length / _cfg.DModel;
-        if (encFrames == 0) return "";
+        if (encFrames == 0) return ([], 0);
 
-        int promptId = _cfg.ResolvePrompt(language);
-        float[] prompted = ApplyPrompt(encoded, encFrames, promptId);
-        int[] tokens = Decode(prompted, encFrames, maxNewTokens, cancellationToken);
-        return Detokenize(tokens);
+        return (ApplyPrompt(encoded, encFrames, _cfg.ResolvePrompt(language)), encFrames);
     }
+
+    /// <summary>Audio seconds represented by one encoder frame (80 ms here).</summary>
+    public double SecondsPerFrame => _cfg.HopLength * _cfg.SubsamplingFactor / (double)_cfg.SampleRate;
 
     public string TranscribeWav(string path, string language = "English",
         int maxNewTokens = 256, CancellationToken cancellationToken = default)
@@ -190,7 +260,40 @@ public sealed class NemotronAsrRuntime : IAsrRuntime
         return Transcribe(WavFile.ReadMono(stream, _cfg.SampleRate), language, maxNewTokens, cancellationToken);
     }
 
-    public void Dispose() => _reader.Dispose();
+    public void Dispose()
+    {
+        _reader.Dispose();
+        foreach (NemotronWeight weight in EnumerateWeights())
+            weight.Dispose();
+    }
+
+    private IEnumerable<NemotronWeight> EnumerateWeights()
+    {
+        yield return _pre.OutW;
+        foreach (BlockWeights block in _blocks)
+        {
+            yield return block.Ff1W1;
+            yield return block.Ff1W2;
+            yield return block.QW;
+            yield return block.KW;
+            yield return block.VW;
+            yield return block.OutW;
+            yield return block.PosW;
+            yield return block.ConvPw1W;
+            yield return block.ConvPw2W;
+            yield return block.Ff2W1;
+            yield return block.Ff2W2;
+        }
+        yield return _prompt.W0;
+        yield return _prompt.W2;
+        yield return _decoder.Lstm0Wih;
+        yield return _decoder.Lstm0Whh;
+        yield return _decoder.Lstm1Wih;
+        yield return _decoder.Lstm1Whh;
+        yield return _decoder.JointEncW;
+        yield return _decoder.JointPredW;
+        yield return _decoder.JointOutW;
+    }
 
     // ------------------------------------------------------------------
     // Pre-encode + conformer encoder
@@ -429,7 +532,7 @@ public sealed class NemotronAsrRuntime : IAsrRuntime
 
     internal int[] DecodeForDiagnostics(float[] enc, int frames, int maxTokens) => Decode(enc, frames, maxTokens, default);
 
-    private int[] Decode(float[] enc, int frameCount, int maxNewTokens, CancellationToken cancellationToken)
+    private int[] Decode(float[] enc, int frameCount, int maxNewTokens, CancellationToken cancellationToken, List<int>? tokenFrames = null)
     {
         int d = _cfg.DModel;
         var state = new PredictorState(_cfg, _decoder);
@@ -459,6 +562,7 @@ public sealed class NemotronAsrRuntime : IAsrRuntime
 
                 if (best == _cfg.BlankId) break;
                 tokens.Add(best);
+                tokenFrames?.Add(ti);
                 state.Step(best);
             }
         }

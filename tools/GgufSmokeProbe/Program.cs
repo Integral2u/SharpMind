@@ -202,6 +202,9 @@ if (mode == "nemotron-stream")
 if (mode == "nemotron-enc")
     return RunNemotronEnc(path, args);
 
+if (mode == "nemotron-mmbench")
+    return RunNemotronMatMulBench(path);
+
 if (mode == "tts-runtime")
     return await RunTtsRuntimeAsync(path, args);
 
@@ -326,10 +329,11 @@ static int RunNemotronAsr(string modelPath, string[] args)
             Array.Resize(ref pcm, (int)(seconds * runtime.SampleRate));
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        string text = runtime.Transcribe(pcm, language, maxTokens);
+        (string text, var words) = runtime.TranscribeWithWords(pcm, language, maxTokens);
         Console.WriteLine(
             $"NEMOTRON {Path.GetFileName(wavPath)} ({pcm.Length / (double)runtime.SampleRate:F2}s audio, " +
             $"{sw.Elapsed.TotalSeconds:F1}s compute): {text}");
+        Console.WriteLine("  words: " + string.Join(" ", words.Select(w => $"{w.Text}@{w.StartSeconds:F2}")));
     }
     return 0;
 }
@@ -354,8 +358,10 @@ static int RunNemotronStream(string modelPath, string[] args)
     using var runtime = new SharpMind.Model.Asr.NemotronAsrRuntime(modelPath);
     float[] pcm = SharpMind.Model.Audio.WavFile.ReadMono(wavPath, runtime.SampleRate);
     using var session = runtime.StartStreaming(language, group);
+    session.Profile = true;
     Console.WriteLine($"NEMOTRON-STREAM load {load.Elapsed.TotalSeconds:F1}s  {pcm.Length / (double)runtime.SampleRate:F2}s audio  " +
-        $"group={group} ({session.FramesPerStep} frames/step)  q8={(SharpMind.Model.Asr.NemotronAsrRuntime.QuantizedWeightsSupported ? "on" : "off")}");
+        $"group={group} ({session.FramesPerStep} frames/step)  q8={(SharpMind.Model.Asr.NemotronAsrRuntime.QuantizedWeightsSupported ? "on" : "off")}  " +
+        $"repack={SharpMind.Core.Quantization.WideRepackBudget.AllocatedBytes / 1048576.0:F0}MB");
 
     int stepSamples = Math.Max(1, (int)(feedSeconds * runtime.SampleRate));
     var watch = System.Diagnostics.Stopwatch.StartNew();
@@ -377,6 +383,14 @@ static int RunNemotronStream(string modelPath, string[] args)
     watch.Stop();
     Console.WriteLine($"NEMOTRON-STREAM ({watch.Elapsed.TotalSeconds:F1}s compute, first text {firstAt:F1}s, " +
         $"{session.EncodedFrames} frames): {final}");
+    Console.WriteLine($"  profile: pre {session.ProfileSeconds[0]:F2}s  blocks {session.ProfileSeconds[1]:F2}s  " +
+        $"prompt {session.ProfileSeconds[2]:F2}s  decode {session.ProfileSeconds[3]:F2}s  " +
+        $"ff1 {session.ProfileSeconds[4]:F2}s  attn {session.ProfileSeconds[5]:F2}s  conv {session.ProfileSeconds[6]:F2}s  ff2 {session.ProfileSeconds[7]:F2}s");
+    Console.WriteLine($"  words ({session.Words.Count}): " +
+        string.Join(" ", session.Words.Select(w => $"{w.Text}@{w.StartSeconds:F2}")));
+    string[] vocab = runtime.Config.Vocab;
+    Console.WriteLine("  tokens: " + string.Join(" ",
+        session.Tokens.Select(id => id >= 0 && id < vocab.Length ? vocab[id].Replace('\u2581', '_') : $"<{id}>")));
     return 0;
 }
 
@@ -453,6 +467,60 @@ static int RunNemotronEnc(string modelPath, string[] args)
             Console.WriteLine($"frame {t,4}: mean {mean:F5} max {max:F4}");
     }
     Console.WriteLine($"overall mean {overall / (common * (double)d):F5}; first mean>0.02 at frame {firstBad}");
+    return 0;
+}
+
+// `nemotron-mmbench <model.gguf>` times the float, raw-Q8 and wide-Q8 weight
+// paths at the encoder's matmul shapes for M = 1..64.
+static unsafe int RunNemotronMatMulBench(string modelPath)
+{
+    _ = modelPath;   // the shapes are fixed; the path only anchors the project reference
+    const int In = 1024, Out = 4096;
+    var random = new Random(42);
+    var values = new float[(long)Out * In];
+    for (int i = 0; i < values.Length; i++) values[i] = (float)(random.NextDouble() * 2 - 1) * 0.05f;
+
+    byte[] blocks = SharpMind.Core.Quantization.TensorQuantizer.Quantize(
+        values, [In, Out], SharpMind.Core.Quantization.QuantDType.Q8_0);
+    var rawWeight = SharpMind.Model.Asr.NemotronWeight.FromQ8Blocks(blocks, In, Out);
+    var floatWeight = SharpMind.Model.Asr.NemotronWeight.FromValues(values, In, Out);
+    using var wide = SharpMind.Core.Quantization.Q8_0WideWeights.TryCreate(blocks, In, Out, keepSource: false);
+    Console.WriteLine($"shape {Out}x{In} q8=fp16x32  wide={(wide is null ? "unavailable" : "ready")}");
+
+    foreach (int m in new[] { 1, 2, 4, 8, 16, 32, 64 })
+    {
+        var x = new float[m * In];
+        for (int i = 0; i < x.Length; i++) x[i] = (float)(random.NextDouble() * 2 - 1);
+        var y = new float[m * Out];
+        int iters = Math.Max(3, 2_000_000 / (m * In * Out / 1000));
+
+        double Time(Action action)
+        {
+            action();   // warm
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            for (int i = 0; i < iters; i++) action();
+            sw.Stop();
+            return sw.Elapsed.TotalSeconds / iters;
+        }
+
+        double raw = Time(() => rawWeight.Multiply(x, 0, m, null, y));
+        double f32 = Time(() => floatWeight.Multiply(x, 0, m, null, y));
+        double? wideT = null;
+        if (wide is not null)
+        {
+            fixed (float* px = x)
+            fixed (float* py = y)
+            {
+                long xAddr = (long)px, yAddr = (long)py;
+                wideT = Time(() => wide.MatMul((float*)xAddr, (float*)yAddr, m));
+            }
+        }
+
+        double gflops(double seconds) => 2.0 * m * In * Out / seconds / 1e9;
+        Console.WriteLine($"m={m,3}  raw-q8 {raw * 1000,8:F2}ms {gflops(raw),6:F2} GF/s  " +
+            $"float {f32 * 1000,8:F2}ms {gflops(f32),6:F2} GF/s  " +
+            (wideT is null ? "" : $"wide {wideT * 1000,8:F2}ms {gflops(wideT.Value),6:F2} GF/s"));
+    }
     return 0;
 }
 

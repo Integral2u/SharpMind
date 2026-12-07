@@ -1,3 +1,5 @@
+using System.Numerics;
+
 namespace SharpMind.Model.Asr;
 
 /// <summary>
@@ -39,6 +41,9 @@ public sealed class NemotronStreamingSession : IDisposable
     private readonly Scratch _scratch;
 
     private readonly List<int> _tokens = [];
+    private readonly List<int> _tokenFrames = [];
+    private List<NemotronWord>? _words;
+    private int _wordsTokenCount = -1;
     private readonly NemotronAsrRuntime.PredictorState _predictor;
     private readonly float[] _encProj;
     private readonly float[] _predProj;
@@ -100,6 +105,29 @@ public sealed class NemotronStreamingSession : IDisposable
     /// <summary>Tokens decoded so far.</summary>
     public IReadOnlyList<int> Tokens => _tokens;
 
+    /// <summary>
+    /// Decoded words with their audio spans. Greedy RNNT emission is final, so
+    /// this list only ever grows: a host can commit every word it has seen.
+    /// </summary>
+    public IReadOnlyList<NemotronWord> Words
+    {
+        get
+        {
+            if (_words is null || _wordsTokenCount != _tokens.Count)
+            {
+                _words = NemotronWordBuilder.Build(_tokens, _tokenFrames, _cfg.Vocab, SecondsPerFrame);
+                _wordsTokenCount = _tokens.Count;
+            }
+            return _words;
+        }
+    }
+
+    /// <summary>Seconds of audio the encoder has consumed.</summary>
+    public double CommittedSeconds => _melConsumed * _cfg.HopLength / (double)_cfg.SampleRate;
+
+    /// <summary>Audio seconds represented by one encoder frame (80 ms here).</summary>
+    public double SecondsPerFrame => _cfg.HopLength * _cfg.SubsamplingFactor / (double)_cfg.SampleRate;
+
     /// <summary>Encoder frames the stream has advanced through.</summary>
     public int EncodedFrames { get; private set; }
 
@@ -108,6 +136,12 @@ public sealed class NemotronStreamingSession : IDisposable
 
     /// <summary>When set, each chunk clones its encoder output into <see cref="LastEncoding"/>.</summary>
     internal bool CaptureEncoding { get; set; }
+
+    /// <summary>When set, accumulates time per chunk phase (pre-encode, blocks, prompt, decode).</summary>
+    internal bool Profile { get; set; }
+
+    /// <summary>Phase totals in seconds when <see cref="Profile"/> is set.</summary>
+    internal double[] ProfileSeconds { get; } = new double[8];
 
     /// <summary>Frame count of <see cref="LastEncoding"/>.</summary>
     internal int LastEncodingFrames { get; private set; }
@@ -248,7 +282,9 @@ public sealed class NemotronStreamingSession : IDisposable
     private void ProcessChunk(float[] melChunk, int melFrames, int drop, int trimTail, int limit)
     {
         int d = _cfg.DModel;
+        long t0 = Profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         float[] pre = _runtime.PreEncode(melChunk, melFrames);
+        long t1 = Profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         int t = pre.Length / d - drop - trimTail;
         if (limit > 0 && t > limit) t = limit;
         if (t <= 0) return;
@@ -270,8 +306,18 @@ public sealed class NemotronStreamingSession : IDisposable
             LastEncodingFrames = t;
         }
 
+        long t2 = Profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         float[] prompted = _runtime.ApplyPrompt(x, t, _promptId);
+        long t3 = Profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         DecodeFrames(prompted, t);
+        if (Profile)
+        {
+            long t4 = System.Diagnostics.Stopwatch.GetTimestamp();
+            ProfileSeconds[0] += System.Diagnostics.Stopwatch.GetElapsedTime(t0, t1).TotalSeconds;
+            ProfileSeconds[1] += System.Diagnostics.Stopwatch.GetElapsedTime(t1, t2).TotalSeconds;
+            ProfileSeconds[2] += System.Diagnostics.Stopwatch.GetElapsedTime(t2, t3).TotalSeconds;
+            ProfileSeconds[3] += System.Diagnostics.Stopwatch.GetElapsedTime(t3, t4).TotalSeconds;
+        }
 
         _channelLength = Math.Min(_leftContext, _channelLength + t);
         EncodedFrames += t;
@@ -317,12 +363,14 @@ public sealed class NemotronStreamingSession : IDisposable
         Scratch s = _scratch;
         int length = t * d;
 
+        long b0 = Profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         // FF1 (half residual).
         NemotronAsrRuntime.LayerNorm(x, t, d, b.NormFf1W, b.NormFf1B, s.Norm);
         NemotronAsrRuntime.Linear(b.Ff1W1, s.Norm, t, null, s.Ffn);
         for (int i = 0; i < t * _cfg.FfnDim; i++) s.Ffn[i] = NemotronAsrRuntime.Silu(s.Ffn[i]);
         NemotronAsrRuntime.Linear(b.Ff1W2, s.Ffn, t, null, s.Proj);
         for (int i = 0; i < length; i++) x[i] += 0.5f * s.Proj[i];
+        long b1 = Profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
 
         // Relative-position attention over the cached window plus this chunk.
         NemotronAsrRuntime.LayerNorm(x, t, d, b.NormAttnW, b.NormAttnB, s.Norm);
@@ -342,6 +390,7 @@ public sealed class NemotronStreamingSession : IDisposable
 
         Rotate(cache.Key, s.KeyNew, t, d);
         Rotate(cache.Value, s.ValueNew, t, d);
+        long b2 = Profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
 
         // Convolution module with the last (kernel-1) post-GLU frames cached.
         NemotronAsrRuntime.LayerNorm(x, t, d, b.NormConvW, b.NormConvB, s.Norm);
@@ -353,6 +402,7 @@ public sealed class NemotronStreamingSession : IDisposable
 
         ConvModule(s.Glu, t, b, cache.Conv);
         for (int i = 0; i < length; i++) x[i] += s.Conv[i];
+        long b3 = Profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
 
         // FF2 (half residual) and the block norm.
         NemotronAsrRuntime.LayerNorm(x, t, d, b.NormFf2W, b.NormFf2B, s.Norm);
@@ -363,6 +413,14 @@ public sealed class NemotronStreamingSession : IDisposable
 
         NemotronAsrRuntime.LayerNorm(x, t, d, b.NormOutW, b.NormOutB, s.Norm);
         Array.Copy(s.Norm, x, length);
+        if (Profile)
+        {
+            long b4 = System.Diagnostics.Stopwatch.GetTimestamp();
+            ProfileSeconds[4] += System.Diagnostics.Stopwatch.GetElapsedTime(b0, b1).TotalSeconds;
+            ProfileSeconds[5] += System.Diagnostics.Stopwatch.GetElapsedTime(b1, b2).TotalSeconds;
+            ProfileSeconds[6] += System.Diagnostics.Stopwatch.GetElapsedTime(b2, b3).TotalSeconds;
+            ProfileSeconds[7] += System.Diagnostics.Stopwatch.GetElapsedTime(b3, b4).TotalSeconds;
+        }
         return x;
     }
 
@@ -513,6 +571,7 @@ public sealed class NemotronStreamingSession : IDisposable
 
                 if (best == _cfg.BlankId) break;
                 _tokens.Add(best);
+                _tokenFrames.Add(EncodedFrames + ti);
                 _predictor.Step(best);
             }
         }
@@ -536,9 +595,15 @@ public sealed class NemotronStreamingSession : IDisposable
 
     private static float Dot(float[] a, float[] b, int bOffset, int count)
     {
-        double sum = 0;
-        for (int i = 0; i < count; i++) sum += (double)a[i] * b[bOffset + i];
-        return (float)sum;
+        int width = Vector<float>.Count;
+        var acc = Vector<float>.Zero;
+        int i = 0;
+        for (; i <= count - width; i += width)
+            acc += new Vector<float>(a, i) * new Vector<float>(b, bOffset + i);
+
+        float sum = Vector.Dot(acc, Vector<float>.One);
+        for (; i < count; i++) sum += a[i] * b[bOffset + i];
+        return sum;
     }
 
     private sealed class StreamLayerCache

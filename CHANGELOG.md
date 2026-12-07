@@ -40,6 +40,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   loses only the final period), with incremental text from about one second of
   audio. `groupChunks` (1-4) trades latency for throughput, and
   `GgufSmokeProbe nemotron-stream` prints each update with its wall-clock time.
+  Sessions expose append-only `Words` spans plus `CommittedSeconds` for caption
+  UIs, and the batch path gained `TranscribeWithWords` for the same spans over a
+  whole file. Timestamps come from the encoder frame that emitted each token, so
+  a checkpoint that defers its last tokens (the short "Hello World." sample emits
+  at the final frame) reports them late.
 
 - **Common ASR runtime surface** - `IAsrRuntime` gives hosts one transcript
   contract for native speech-to-text, and `Lfm3AudioRuntime` implements it at
