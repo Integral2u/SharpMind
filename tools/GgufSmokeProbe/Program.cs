@@ -308,7 +308,9 @@ static int RunNemotronAsr(string modelPath, string[] args)
     var load = System.Diagnostics.Stopwatch.StartNew();
     using var runtime = new SharpMind.Model.Asr.NemotronAsrRuntime(modelPath);
     Console.WriteLine($"NEMOTRON load {load.Elapsed.TotalSeconds:F1}s  d_model={runtime.Config.DModel} " +
-        $"layers={runtime.Config.NumLayers} vocab={runtime.Config.VocabSize} lang={language}");
+        $"layers={runtime.Config.NumLayers} vocab={runtime.Config.VocabSize} lang={language}  " +
+        $"heap={GC.GetTotalMemory(false) / 1048576.0:F0}MB ws={Environment.WorkingSet / 1048576.0:F0}MB " +
+        $"q8={(SharpMind.Model.Asr.NemotronAsrRuntime.QuantizedWeightsSupported ? "on" : "off")}");
 
     foreach (var (wavPath, seconds) in specs)
     {

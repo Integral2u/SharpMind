@@ -36,10 +36,20 @@ public sealed class GgufTensorReader : IDisposable
     public float[] ReadFloat32(string name)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (!_tensors.TryGetValue(name, out TensorInfo info))
+        byte[] raw = ReadRaw(name, out TensorInfo info);
+        return Dequantize(raw, info);
+    }
+
+    /// <summary>
+    /// Reads a tensor's raw bytes without dequantizing. The ASR runtime keeps
+    /// Q8_0 blocks resident and feeds them to the block matmul kernels.
+    /// </summary>
+    public byte[] ReadRaw(string name, out TensorInfo info)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (!_tensors.TryGetValue(name, out info))
             throw new KeyNotFoundException($"Tensor '{name}' is not in {_meta.GetString("general.name")}.");
 
-        int count = ComputeCount(info);
         long byteCount = QuantizationOps.GetRawTensorByteCount(info.Shape, info.Dtype);
         if (byteCount <= 0 || byteCount > int.MaxValue)
             throw new InvalidDataException($"Tensor '{name}' has an invalid byte size {byteCount}.");
@@ -47,7 +57,14 @@ public sealed class GgufTensorReader : IDisposable
         var raw = new byte[byteCount];
         _stream.Position = _meta.DataOffset + info.Offset;
         _stream.ReadExactly(raw);
-        return Dequantize(raw, info.Shape, info.Dtype, count);
+        return raw;
+    }
+
+    /// <summary>Dequantizes bytes previously returned by <see cref="ReadRaw"/>.</summary>
+    public float[] Dequantize(byte[] raw, TensorInfo info)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        return Dequantize(raw, info.Shape, info.Dtype, ComputeCount(info));
     }
 
     /// <summary>Reads a tensor and reshapes it to its GGUF dimensions (ne[0] first).</summary>

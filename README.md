@@ -224,7 +224,7 @@ _* LFM3-1.7B was added in 1.1.1.0 as a single-run text smoke check. The tri-hybr
 |---|---|---|---|
 | ZONOS3-Mini | `Zonos3TtsRuntime` | 44.1 kHz WAV | ZAC codec; official F32 `mmproj` preferred; 27 built-in voices. |
 | LFM3-Audio-2B | `Lfm3TtsRuntime` | 24 kHz WAV | LiquidCodec; the audio encoder and codec live in the LFM3-Audio `mmproj`. |
-| Nemotron-3.5-ASR-Streaming-0.6B | `NemotronAsrRuntime` | Text | Cache-aware FastConformer-RNNT `asr` GGUF; 39 languages selected through the checkpoint's prompt MLP. |
+| Nemotron-3.5-ASR-Streaming-0.6B | `NemotronAsrRuntime` | Text | Cache-aware FastConformer-RNNT `asr` GGUF; 39 languages via the prompt MLP; long audio is windowed and merged. |
 
 The Speech panel in Studio prints the resolved runtime, sample rate and projector before synthesizing, so a model/projector mismatch is visible before generating.
 

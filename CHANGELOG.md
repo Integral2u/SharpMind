@@ -19,10 +19,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   projector. `NemotronAsrConfig`, `NemotronMel` and `NemotronMelOptions` expose
   the metadata and frontend to hosts and tests, and
   `GgufSmokeProbe nemotron-asr <model> <wav>[,<seconds>]` transcribes one or
-  more clips against a single load. Linear and LayerNorm are SIMD-vectorised and
-  fanned out across cores; verified end to end with "Hello World." and "Hello
-  from the new text to speech runtime." on the 0.6B Q8_0 checkpoint (5 s of
-  audio in ~8 s, ~2.4 GB resident).
+  more clips against a single load. Encoder weights stay in their Q8_0 blocks
+  and stream through the same block matmul kernels the text engine uses
+  (~760 MB resident instead of a 2.4 GB float copy); LayerNorm and the float
+  fallback are SIMD-vectorised and fanned out across cores. Audio longer than
+  the checkpoint's positional table is transcribed in overlapping 240 s windows
+  and merged, so long recordings no longer hit a hard length limit. Verified end
+  to end with "Hello World." and "Hello from the new text to speech runtime." on
+  the 0.6B Q8_0 checkpoint (5 s of audio in ~4.6 s).
 
 - **Common ASR runtime surface** - `IAsrRuntime` gives hosts one transcript
   contract for native speech-to-text, and `Lfm3AudioRuntime` implements it at
