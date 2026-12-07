@@ -5,6 +5,25 @@ using SharpMind.Server.Features;
 namespace SharpMind.Server;
 
 /// <summary>
+/// KV-cache implementation for hosted, non-batched chat sessions. The hosted
+/// generator stays <c>StandardGeneratorBuilder</c>: Medusa needs trained heads
+/// and is deliberately local-only, and speculative decoding needs a configured
+/// draft model. Chat batching owns its own rows, so this setting applies only
+/// when chat batching is off.
+/// </summary>
+public enum HostedKvCache
+{
+    /// <summary>Flat pre-allocated buffer. Baseline and always safe.</summary>
+    Standard,
+    /// <summary>Page/block allocation. Lower memory and often faster for many or growing sequences.</summary>
+    Paged,
+    /// <summary>Q8_0 cache. Lower memory, but may change greedy output; gate behind a quality check.</summary>
+    QuantizedQ8_0,
+    /// <summary>Int8 keys/values. About a quarter of Standard memory, but may change greedy output.</summary>
+    Int8
+}
+
+/// <summary>
 /// Options for configuring the SharpMind HTTP server. Set via the builder
 /// API (highest priority), CLI args, or appsettings.json.
 /// </summary>
@@ -97,6 +116,15 @@ public sealed class SharpMindServerOptions
     /// cross-request prefix cache) because the batcher owns the rows.
     /// </summary>
     public bool BatchChatCompletions { get; set; } = true;
+
+    /// <summary>
+    /// KV-cache implementation for non-batched chat sessions. Defaults to the
+    /// flat <see cref="HostedKvCache.Standard"/> cache. <see cref="HostedKvCache.Paged"/>
+    /// measured faster and lighter on the SmolLM2 CPU test; quantized/Int8 need
+    /// a quality guard before they are used for hosted traffic.
+    /// Set via --kv-cache CLI flag.
+    /// </summary>
+    public HostedKvCache KvCache { get; set; } = HostedKvCache.Standard;
 
     /// <summary>
     /// Optional bearer/API key. When set, the destructive operational

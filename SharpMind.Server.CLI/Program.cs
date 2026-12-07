@@ -70,6 +70,26 @@ for (int i = 0; i < cliArgs.Length; i++)
         case "--no-chat-batching":
             options.BatchChatCompletions = false;
             break;
+        case "--generator" when i + 1 < cliArgs.Length:
+            var generatorArg = cliArgs[++i];
+            if (!generatorArg.Equals("standard", StringComparison.OrdinalIgnoreCase))
+            {
+                Console.Error.WriteLine(
+                    $"[SharpMind] Generator '{generatorArg}' is not supported hosted. Use standard; "
+                    + "Medusa is local-only and speculative decoding needs a configured draft model.");
+                return;
+            }
+            break;
+        case "--kv-cache" when i + 1 < cliArgs.Length:
+            var kvCacheArg = cliArgs[++i];
+            if (!TryParseKvCache(kvCacheArg, out var kvCache))
+            {
+                Console.Error.WriteLine(
+                    $"[SharpMind] Unknown KV cache '{kvCacheArg}'. Use standard, paged, quantized-q8_0 or int8.");
+                return;
+            }
+            options.KvCache = kvCache;
+            break;
         case "--api-key" when i + 1 < cliArgs.Length:
             options.ApiKey = cliArgs[++i];
             break;
@@ -748,6 +768,28 @@ static async Task<StringBuilder> StreamChatCompletion(HttpClient http, Dictionar
     return sb;
 }
 
+static bool TryParseKvCache(string value, out HostedKvCache cache)
+{
+    switch (value.Trim().ToLowerInvariant())
+    {
+        case "standard":
+            cache = HostedKvCache.Standard;
+            return true;
+        case "paged":
+            cache = HostedKvCache.Paged;
+            return true;
+        case "quantized" or "quantized-q8_0" or "quantized-q8":
+            cache = HostedKvCache.QuantizedQ8_0;
+            return true;
+        case "int8":
+            cache = HostedKvCache.Int8;
+            return true;
+        default:
+            cache = HostedKvCache.Standard;
+            return false;
+    }
+}
+
 static void PrintUsage()
 {
     Console.WriteLine("""
@@ -781,6 +823,13 @@ static void PrintUsage()
                             instead of sharing the model's batch. Slower under
                             concurrency, but keeps incremental per-turn KV reuse
                             and the cross-request prefix cache.
+      --kv-cache <kind>     KV cache for non-batched chat sessions:
+                            standard (default), paged, quantized-q8_0, int8.
+                            Quantized and Int8 change outputs and need a
+                            quality check. Ignored while chat batching is on.
+      --generator <kind>    Only "standard" is supported on the hosted server.
+                            Medusa stays local-only; speculative decoding needs
+                            a configured draft model.
       --api-key <key>       Require this key (Authorization: Bearer or
                             X-Api-Key) for shutdown/model-delete endpoints.
                             Sentinel: also sent by --stop and unload.

@@ -56,11 +56,24 @@ public sealed class SessionFactory(SharpMindServerOptions options, PrefixCache p
         // Batched chat: the session's generators enqueue into the model's shared
         // batcher. No per-session cache exists there, so the prefix cache is
         // bypassed below (a restored snapshot would land in the batcher's rows).
+        // The batcher owns its own rows, so a non-standard KV cache option only
+        // applies to the non-batched path.
+        bool batched = _options.BatchChatCompletions && _batches is not null;
+        Type cacheBuilder = batched
+            ? typeof(KVCacherBuilder)
+            : _options.KvCache switch
+            {
+                HostedKvCache.Paged => typeof(PagedKVCacherBuilder),
+                HostedKvCache.QuantizedQ8_0 => typeof(QuantizedKVCacherBuilder),
+                HostedKvCache.Int8 => typeof(Int8KVCacherBuilder),
+                _ => typeof(KVCacherBuilder),
+            };
+
         Func<IGenerator<KVCacherBuilder>>? generatorFactory = null;
         BatchedGenerator? batcher = null;
-        if (_options.BatchChatCompletions && _batches is not null)
+        if (batched)
         {
-            batcher = _batches.Get(loaded);
+            batcher = _batches!.Get(loaded);
             bool addBos = ModelMetaData.ResolveAddBos(loaded.Meta, loaded.Tokenizer.UseSentencePieceMerge);
             bool addEos = ModelMetaData.ResolveAddEos(loaded.Meta);
             int layers = loaded.Model.Config.NumLayers;
@@ -68,10 +81,12 @@ public sealed class SessionFactory(SharpMindServerOptions options, PrefixCache p
                 batcher, loaded.Tokenizer, layers, addBos, addEos);
         }
 
-        // Build the session via the standard factory
+        // Build the session via the standard factory. Pass the OPEN generator
+        // definition so the chosen cache builder closes the pair correctly;
+        // Medusa is intentionally not reachable from the hosted server.
         var session = ChatSessionFactory.CreateChatSession(
-            typeof(StandardGeneratorBuilder<KVCacherBuilder>),
-            typeof(KVCacherBuilder),
+            typeof(StandardGeneratorBuilder<>),
+            cacheBuilder,
             loaded.Model,
             loaded.Tokenizer,
             loaded.Meta,

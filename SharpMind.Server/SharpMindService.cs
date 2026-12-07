@@ -223,6 +223,9 @@ public sealed class SharpMindService : IAsyncDisposable
                 queued = gate.Queued,
                 maxGenerating = gate.MaxConcurrent,
                 maxQueued = gate.MaxQueued,
+                generator = "standard",
+                kvCache = options.KvCache.ToString(),
+                chatBatching = options.BatchChatCompletions,
                 prefixCache = new
                 {
                     enabled = prefixCache.Enabled,
