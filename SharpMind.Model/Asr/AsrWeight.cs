@@ -13,13 +13,13 @@ namespace SharpMind.Model.Asr;
 /// vectorised kernels the text engine uses. Other dtypes (F32/F16) and hosts
 /// without an AVX2+FMA/NEON kernel fall back to a float copy.
 /// </summary>
-internal sealed class NemotronWeight
+internal sealed class AsrWeight
 {
     private readonly float[]? _values;
     private readonly byte[]? _blocks;
     private readonly Q8_0WideWeights? _wide;
 
-    private NemotronWeight(int inDim, int outDim, float[]? values, byte[]? blocks, Q8_0WideWeights? wide)
+    private AsrWeight(int inDim, int outDim, float[]? values, byte[]? blocks, Q8_0WideWeights? wide)
     {
         InDim = inDim;
         OutDim = outDim;
@@ -42,7 +42,7 @@ internal sealed class NemotronWeight
     /// <summary>True when this host has a Q8_0 vec-dot kernel worth keeping blocks for.</summary>
     public static bool SupportsQ8 { get; } = IsArm64 || (Avx2.IsSupported && Fma.IsSupported);
 
-    public static NemotronWeight Load(GgufTensorReader reader, string name)
+    public static AsrWeight Load(GgufTensorReader reader, string name)
     {
         ArgumentNullException.ThrowIfNull(reader);
         byte[] raw = reader.ReadRaw(name, out TensorInfo info);
@@ -60,25 +60,25 @@ internal sealed class NemotronWeight
                 Q8_0WideWeights.IsSupported(inDim, outDim))
             {
                 Q8_0WideWeights? wide = Q8_0WideWeights.TryCreate(raw, inDim, outDim, keepSource: false);
-                if (wide is not null) return new NemotronWeight(inDim, outDim, null, null, wide);
+                if (wide is not null) return new AsrWeight(inDim, outDim, null, null, wide);
             }
-            return new NemotronWeight(inDim, outDim, null, raw, null);
+            return new AsrWeight(inDim, outDim, null, raw, null);
         }
 
-        return new NemotronWeight(inDim, outDim, reader.Dequantize(raw, info), null, null);
+        return new AsrWeight(inDim, outDim, reader.Dequantize(raw, info), null, null);
     }
 
     /// <summary>Test/fallback construction from a row-major [outDim, inDim] float copy.</summary>
-    public static NemotronWeight FromValues(float[] values, int inDim, int outDim)
+    public static AsrWeight FromValues(float[] values, int inDim, int outDim)
     {
         ArgumentNullException.ThrowIfNull(values);
         if (values.Length != (long)inDim * outDim)
             throw new ArgumentException($"Expected {inDim * (long)outDim} values, got {values.Length}.", nameof(values));
-        return new NemotronWeight(inDim, outDim, values, null, null);
+        return new AsrWeight(inDim, outDim, values, null, null);
     }
 
     /// <summary>Test construction from raw Q8_0 blocks (34 bytes per 32 values).</summary>
-    public static NemotronWeight FromQ8Blocks(byte[] blocks, int inDim, int outDim)
+    public static AsrWeight FromQ8Blocks(byte[] blocks, int inDim, int outDim)
     {
         ArgumentNullException.ThrowIfNull(blocks);
         if (inDim % 32 != 0)
@@ -86,7 +86,7 @@ internal sealed class NemotronWeight
         long expected = (long)outDim * (inDim / 32) * 34;
         if (blocks.Length != expected)
             throw new ArgumentException($"Expected {expected} block bytes, got {blocks.Length}.", nameof(blocks));
-        return new NemotronWeight(inDim, outDim, null, blocks, null);
+        return new AsrWeight(inDim, outDim, null, blocks, null);
     }
 
     /// <summary>y[r, o] = bias[o] + sum_i x[xOffset + r*InDim + i] * W[o, i].</summary>

@@ -5,21 +5,21 @@ namespace SharpMind.Model.Asr;
 /// start of the stream and cover the encoder frames that produced the word, so
 /// they are stable once the word is returned.
 /// </summary>
-public readonly record struct NemotronWord(string Text, double StartSeconds, double EndSeconds);
+public readonly record struct AsrWord(string Text, double StartSeconds, double EndSeconds);
 
 /// <summary>
 /// Groups SentencePiece tokens (U+2581 marks a word start) into words and maps
 /// their encoder frames to seconds.
 /// </summary>
-internal static class NemotronWordBuilder
+internal static class AsrWordBuilder
 {
-    public static List<NemotronWord> Build(
+    public static List<AsrWord> Build(
         IReadOnlyList<int> tokens,
         IReadOnlyList<int> tokenFrames,
         IReadOnlyList<string> vocab,
         double secondsPerFrame)
     {
-        var words = new List<NemotronWord>();
+        var words = new List<AsrWord>();
         var text = new System.Text.StringBuilder();
         double start = 0;
         double end = 0;
@@ -28,7 +28,7 @@ internal static class NemotronWordBuilder
         void Flush()
         {
             if (text.Length == 0) return;
-            words.Add(new NemotronWord(text.ToString(), start, end));
+            words.Add(new AsrWord(text.ToString(), start, end));
             text.Clear();
         }
 

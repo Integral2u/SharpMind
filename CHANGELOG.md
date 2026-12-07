@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- **Nemotron ASR (cache-aware FastConformer-RNNT)** - `NemotronAsrRuntime`
+- **Nemotron ASR (cache-aware FastConformer-RNNT)** - `ConformerAsrRuntime`
   implements `IAsrRuntime` for NVIDIA's `asr` GGUF checkpoints in managed code:
   the checkpoint's own 128-bin mel filterbank with NeMo's `log(x + 2^-24)`
   scaling and pre-emphasis, the causal 8x conv pre-encode, 24 conformer blocks
@@ -16,9 +16,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   context stored in the file (`[56, 3]`), the 2-layer LSTM RNNT predictor, the
   640-wide joint network and the 128-way language prompt MLP. Greedy RNNT
   decoding returns the transcript directly, with no external runtime or
-  projector. `NemotronAsrConfig`, `NemotronMel` and `NemotronMelOptions` expose
+  projector. `ConformerAsrConfig`, `AsrMel` and `AsrMelOptions` expose
   the metadata and frontend to hosts and tests, and
-  `GgufSmokeProbe nemotron-asr <model> <wav>[,<seconds>]` transcribes one or
+  `GgufSmokeProbe conformer-asr <model> <wav>[,<seconds>]` transcribes one or
   more clips against a single load. Encoder weights stay in their Q8_0 blocks
   and stream through the same block matmul kernels the text engine uses
   (~760 MB resident instead of a 2.4 GB float copy); LayerNorm and the float
@@ -28,8 +28,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   to end with "Hello World." and "Hello from the new text to speech runtime." on
   the 0.6B Q8_0 checkpoint (5 s of audio in ~4.6 s).
 
-- **Nemotron cache-aware streaming** - `NemotronAsrRuntime.StartStreaming`
-  returns a `NemotronStreamingSession` that encodes 320 ms chunks against
+- **Nemotron cache-aware streaming** - `ConformerAsrRuntime.StartStreaming`
+  returns a `AsrStreamingSession` that encodes 320 ms chunks against
   per-layer 56-frame K/V and 8-frame conv caches, carries the RNNT predictor
   state, and returns the growing transcript after every feed. The frontend
   re-windows a trimmed PCM buffer with the checkpoint's 9-frame pre-encode
@@ -39,7 +39,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   batch path: the 2.7 s and 5 s clips transcribe identically (the 2.2 s clip
   loses only the final period), with incremental text from about one second of
   audio. `groupChunks` (1-4) trades latency for throughput, and
-  `GgufSmokeProbe nemotron-stream` prints each update with its wall-clock time.
+  `GgufSmokeProbe conformer-stream` prints each update with its wall-clock time.
+
+- **Parakeet TDT (token-and-duration transducer)** - `ConformerAsrRuntime` now
+  reads offline NeMo `asr` checkpoints as well as Nemotron: TDT heads
+  (`asr.tdt.durations`, with the joint logits split into token and duration bins
+  and frames advanced by the predicted duration), full (regular) attention,
+  symmetric conv-module padding with the batch-norm running stats fused at load,
+  the non-causal pre-encode geometry (16-bin flatten), and per-feature mel
+  normalisation. Type names are family-neutral now - `ConformerAsrRuntime`,
+  `ConformerAsrConfig`, `AsrMel`, `AsrWeight`, `AsrStreamingSession`, `AsrWord` -
+  and `StartStreaming` refuses offline checkpoints. Verified with
+  `parakeet-tdt-0.6b-v3` Q8_0 ("Hello world." and "Hello from the new
+  text-to-speech runtime." on the shared samples) with the Nemotron transcripts
+  unchanged. The predictor now starts from NeMo's zero embedding rather than the
+  blank token.
   Sessions expose append-only `Words` spans plus `CommittedSeconds` for caption
   UIs, and the batch path gained `TranscribeWithWords` for the same spans over a
   whole file. Timestamps come from the encoder frame that emitted each token, so

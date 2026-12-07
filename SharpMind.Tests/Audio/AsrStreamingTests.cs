@@ -3,7 +3,7 @@ using Xunit;
 
 namespace SharpMind.Tests.Audio;
 
-public sealed class NemotronStreamingTests
+public sealed class AsrStreamingTests
 {
     [Theory]
     [InlineData(0, 1)]
@@ -14,7 +14,7 @@ public sealed class NemotronStreamingTests
     [InlineData(500, 64)]
     public void CausalFrameCount_MatchesThePreEncodeStages(int melFrames, int expected)
     {
-        Assert.Equal(expected, NemotronStreamingSession.CausalFrameCount(melFrames));
+        Assert.Equal(expected, AsrStreamingSession.CausalFrameCount(melFrames));
     }
 
     [Fact]
@@ -24,7 +24,7 @@ public sealed class NemotronStreamingTests
         int[] tokens = [1, 2, 3, 4, 5, 6];
         int[] frames = [1, 3, 5, 6, 7, 9];
 
-        List<NemotronWord> words = NemotronWordBuilder.Build(tokens, frames, vocab, 0.08);
+        List<AsrWord> words = AsrWordBuilder.Build(tokens, frames, vocab, 0.08);
 
         Assert.Equal(4, words.Count);
 
@@ -47,7 +47,7 @@ public sealed class NemotronStreamingTests
     [Fact]
     public void Words_SkipSpecialAndUnknownIds()
     {
-        List<NemotronWord> words = NemotronWordBuilder.Build([0, 1, 9], [0, 1, 2], ["<blank>", "▁hi"], 0.08);
+        List<AsrWord> words = AsrWordBuilder.Build([0, 1, 9], [0, 1, 2], ["<blank>", "▁hi"], 0.08);
 
         Assert.Single(words);
         Assert.Equal("hi", words[0].Text);
@@ -57,7 +57,7 @@ public sealed class NemotronStreamingTests
     public void Words_TreatAStandaloneMarkerAsAWordBoundary()
     {
         // The model can emit U+2581 as its own token: "▁the" "▁" "ne" "w".
-        List<NemotronWord> words = NemotronWordBuilder.Build(
+        List<AsrWord> words = AsrWordBuilder.Build(
             [0, 1, 2, 3], [1, 2, 3, 4], ["▁the", "▁", "ne", "w"], 0.08);
 
         Assert.Equal(2, words.Count);
@@ -72,7 +72,7 @@ public sealed class NemotronStreamingTests
     [Fact]
     public void Words_PunctuationAttachesToTheCurrentWord()
     {
-        List<NemotronWord> words = NemotronWordBuilder.Build(
+        List<AsrWord> words = AsrWordBuilder.Build(
             [0, 1, 2], [4, 5, 6], ["▁Hello", "▁World", "."], 0.08);
 
         Assert.Equal(2, words.Count);

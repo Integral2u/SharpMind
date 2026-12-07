@@ -4,14 +4,14 @@ using Xunit;
 
 namespace SharpMind.Tests.Audio;
 
-public sealed class NemotronWeightTests
+public sealed class AsrWeightTests
 {
     [Fact]
     public void FloatWeight_MultiplyMatchesTheDefinition()
     {
         // [out=2, in=4]
         float[] values = [1, 2, 3, 4, -1, 0.5f, 0, 2];
-        var weight = NemotronWeight.FromValues(values, inDim: 4, outDim: 2);
+        var weight = AsrWeight.FromValues(values, inDim: 4, outDim: 2);
         float[] x = [1, 0, -1, 2, 0.5f, 1, 1, -1];
         float[] bias = [0.25f, -0.25f];
         var y = new float[2 * 2];
@@ -27,7 +27,7 @@ public sealed class NemotronWeightTests
     [Fact]
     public void Q8Weight_AgreesWithTheDequantizedFloatPath()
     {
-        if (!NemotronWeight.SupportsQ8) return;   // no block kernel on this host
+        if (!AsrWeight.SupportsQ8) return;   // no block kernel on this host
 
         const int inDim = 64, outDim = 32, rows = 2;
         var random = new Random(1234);
@@ -36,8 +36,8 @@ public sealed class NemotronWeightTests
 
         // Q8_0 stores {-1, 0, 1} exactly up to the fp16 block scale.
         byte[] blocks = TensorQuantizer.Quantize(values, [inDim, outDim], QuantDType.Q8_0);
-        NemotronWeight quantized = NemotronWeight.FromQ8Blocks(blocks, inDim, outDim);
-        NemotronWeight exact = NemotronWeight.FromValues(values, inDim, outDim);
+        AsrWeight quantized = AsrWeight.FromQ8Blocks(blocks, inDim, outDim);
+        AsrWeight exact = AsrWeight.FromValues(values, inDim, outDim);
 
         var x = new float[rows * inDim];
         for (int i = 0; i < x.Length; i++) x[i] = random.Next(3) - 1;
@@ -57,7 +57,7 @@ public sealed class NemotronWeightTests
     [Fact]
     public void Multiply_HonoursTheRowOffset()
     {
-        var weight = NemotronWeight.FromValues([1, 1, 1, 2], inDim: 2, outDim: 2);
+        var weight = AsrWeight.FromValues([1, 1, 1, 2], inDim: 2, outDim: 2);
         float[] x = [99, 99, 1, 2, 3, 4];
         var y = new float[2];
 
@@ -70,13 +70,13 @@ public sealed class NemotronWeightTests
     [Fact]
     public void FromValues_RejectsAMismatchedBuffer()
     {
-        Assert.Throws<ArgumentException>(() => NemotronWeight.FromValues(new float[7], 4, 2));
+        Assert.Throws<ArgumentException>(() => AsrWeight.FromValues(new float[7], 4, 2));
     }
 
     [Fact]
     public void FromQ8Blocks_RejectsMismatchedSizes()
     {
-        Assert.Throws<ArgumentException>(() => NemotronWeight.FromQ8Blocks(new byte[34], 32, 2));
-        Assert.Throws<ArgumentException>(() => NemotronWeight.FromQ8Blocks(new byte[34], 48, 1));
+        Assert.Throws<ArgumentException>(() => AsrWeight.FromQ8Blocks(new byte[34], 32, 2));
+        Assert.Throws<ArgumentException>(() => AsrWeight.FromQ8Blocks(new byte[34], 48, 1));
     }
 }

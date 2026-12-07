@@ -3,12 +3,12 @@ using Xunit;
 
 namespace SharpMind.Tests.Audio;
 
-public sealed class NemotronChunkingTests
+public sealed class AsrChunkingTests
 {
     [Fact]
     public void ShortAudio_IsOneWindow()
     {
-        var ranges = NemotronAsrRuntime.PlanWindows(1_600, 16_000, 1_000);
+        var ranges = ConformerAsrRuntime.PlanWindows(1_600, 16_000, 1_000);
 
         Assert.Equal([(0, 1_600)], ranges);
     }
@@ -16,14 +16,14 @@ public sealed class NemotronChunkingTests
     [Fact]
     public void EmptyAudio_HasNoWindows()
     {
-        Assert.Empty(NemotronAsrRuntime.PlanWindows(0, 100, 10));
-        Assert.Empty(NemotronAsrRuntime.PlanWindows(-5, 100, 10));
+        Assert.Empty(ConformerAsrRuntime.PlanWindows(0, 100, 10));
+        Assert.Empty(ConformerAsrRuntime.PlanWindows(-5, 100, 10));
     }
 
     [Fact]
     public void LongAudio_OverlapsAndEndsExactlyAtTheTail()
     {
-        var ranges = NemotronAsrRuntime.PlanWindows(250, window: 100, overlap: 10);
+        var ranges = ConformerAsrRuntime.PlanWindows(250, window: 100, overlap: 10);
 
         Assert.Equal([(0, 100), (90, 100), (180, 70)], ranges);
     }
@@ -38,7 +38,7 @@ public sealed class NemotronChunkingTests
     public void Windows_CoverEverySampleWithoutGaps(int sampleCount)
     {
         const int window = 100, overlap = 10;
-        var ranges = NemotronAsrRuntime.PlanWindows(sampleCount, window, overlap);
+        var ranges = ConformerAsrRuntime.PlanWindows(sampleCount, window, overlap);
 
         Assert.NotEmpty(ranges);
         Assert.Equal(0, ranges[0].Start);
@@ -57,8 +57,8 @@ public sealed class NemotronChunkingTests
     public void OverlapThatIsNotShorterThanTheWindow_Throws()
     {
         Assert.Throws<ArgumentOutOfRangeException>(() =>
-            NemotronAsrRuntime.PlanWindows(500, window: 100, overlap: 100));
+            ConformerAsrRuntime.PlanWindows(500, window: 100, overlap: 100));
         Assert.Throws<ArgumentOutOfRangeException>(() =>
-            NemotronAsrRuntime.PlanWindows(500, window: 0, overlap: 0));
+            ConformerAsrRuntime.PlanWindows(500, window: 0, overlap: 0));
     }
 }

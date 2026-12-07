@@ -3,7 +3,7 @@ using System.Numerics;
 namespace SharpMind.Model.Asr;
 
 /// <summary>
-/// Cache-aware streaming session for <see cref="NemotronAsrRuntime"/>. Audio is
+/// Cache-aware streaming session for <see cref="ConformerAsrRuntime"/>. Audio is
 /// fed incrementally; each step encodes one or more 320 ms chunks (4 encoder
 /// frames each) against the previous 56 frames held in per-layer K/V caches and
 /// carries the RNNT predictor state, so cost and memory stay bounded regardless
@@ -17,7 +17,7 @@ namespace SharpMind.Model.Asr;
 /// thread-safe: feed one stream from one thread.
 /// </para>
 /// </summary>
-public sealed class NemotronStreamingSession : IDisposable
+public sealed class AsrStreamingSession : IDisposable
 {
     /// <summary>Mel frames consumed per 320 ms chunk (8x subsampling x 4 frames).</summary>
     private const int MelFramesPerChunk = 32;
@@ -28,8 +28,8 @@ public sealed class NemotronStreamingSession : IDisposable
     /// <summary>Pre-encoded frames regenerated from the history and discarded.</summary>
     private const int DropExtraPreEncoded = 2;
 
-    private readonly NemotronAsrRuntime _runtime;
-    private readonly NemotronAsrConfig _cfg;
+    private readonly ConformerAsrRuntime _runtime;
+    private readonly ConformerAsrConfig _cfg;
     private readonly int _promptId;
     private readonly int _advanceMel;
     private readonly int _rightEdgeMargin;
@@ -42,9 +42,9 @@ public sealed class NemotronStreamingSession : IDisposable
 
     private readonly List<int> _tokens = [];
     private readonly List<int> _tokenFrames = [];
-    private List<NemotronWord>? _words;
+    private List<AsrWord>? _words;
     private int _wordsTokenCount = -1;
-    private readonly NemotronAsrRuntime.PredictorState _predictor;
+    private readonly ConformerAsrRuntime.PredictorState _predictor;
     private readonly float[] _encProj;
     private readonly float[] _predProj;
     private readonly float[] _joined;
@@ -59,7 +59,7 @@ public sealed class NemotronStreamingSession : IDisposable
     private bool _completed;
     private bool _disposed;
 
-    internal NemotronStreamingSession(NemotronAsrRuntime runtime, string language, int groupChunks)
+    internal AsrStreamingSession(ConformerAsrRuntime runtime, string language, int groupChunks)
     {
         ArgumentNullException.ThrowIfNull(runtime);
         ArgumentOutOfRangeException.ThrowIfLessThan(groupChunks, 1);
@@ -75,14 +75,18 @@ public sealed class NemotronStreamingSession : IDisposable
         _leftContext = _cfg.LeftContext;
         _layerCount = _cfg.NumLayers;
 
+        if (_cfg.ConvNorm != AsrConvNormType.LayerNorm || !_cfg.CausalBlockConv)
+            throw new NotSupportedException(
+                "Streaming supports the causal layer-norm convolution variant only.");
+
         int tMax = 4 * groupChunks + 8;
         _layers = new StreamLayerCache[_layerCount];
         for (int i = 0; i < _layerCount; i++)
             _layers[i] = new StreamLayerCache(_leftContext, _cfg.ConvKernel - 1, _cfg.DModel);
         _scratch = new Scratch(tMax, _leftContext + tMax, _cfg.DModel, _cfg.FfnDim, _cfg.DModel / _cfg.NumHeads);
 
-        _predictor = new NemotronAsrRuntime.PredictorState(_cfg, runtime.DecoderWeightsCore);
-        _predictor.Step(_cfg.BlankId);
+        _predictor = new ConformerAsrRuntime.PredictorState(_cfg, runtime.DecoderWeightsCore);
+        _predictor.Step(-1);
 
         _encProj = new float[_cfg.JointDim];
         _predProj = new float[_cfg.JointDim];
@@ -100,7 +104,7 @@ public sealed class NemotronStreamingSession : IDisposable
     public int FramesPerStep => 4 * GroupChunks;
 
     /// <summary>Transcript of everything decoded so far.</summary>
-    public string Text => NemotronAsrRuntime.Detokenize(_tokens, _cfg.Vocab);
+    public string Text => ConformerAsrRuntime.Detokenize(_tokens, _cfg.Vocab);
 
     /// <summary>Tokens decoded so far.</summary>
     public IReadOnlyList<int> Tokens => _tokens;
@@ -109,13 +113,13 @@ public sealed class NemotronStreamingSession : IDisposable
     /// Decoded words with their audio spans. Greedy RNNT emission is final, so
     /// this list only ever grows: a host can commit every word it has seen.
     /// </summary>
-    public IReadOnlyList<NemotronWord> Words
+    public IReadOnlyList<AsrWord> Words
     {
         get
         {
             if (_words is null || _wordsTokenCount != _tokens.Count)
             {
-                _words = NemotronWordBuilder.Build(_tokens, _tokenFrames, _cfg.Vocab, SecondsPerFrame);
+                _words = AsrWordBuilder.Build(_tokens, _tokenFrames, _cfg.Vocab, SecondsPerFrame);
                 _wordsTokenCount = _tokens.Count;
             }
             return _words;
@@ -199,7 +203,7 @@ public sealed class NemotronStreamingSession : IDisposable
     {
         if (_pcmLength == 0) return;
 
-        float[] mel = NemotronMel.Compute(_pcm.AsSpan(0, _pcmLength), _cfg.MelOptions, _runtime.MelFilterbank);
+        float[] mel = AsrMel.Compute(_pcm.AsSpan(0, _pcmLength), _cfg.MelOptions, _runtime.MelFilterbank);
         int melFrames = mel.Length / _cfg.NumMels;
         long startFrame = _pcmStartSample / _cfg.HopLength;
         long available = startFrame + melFrames;
@@ -349,14 +353,14 @@ public sealed class NemotronStreamingSession : IDisposable
         for (int i = 0; i < _layerCount; i++)
         {
             projected[i] = new float[posLen * d];
-            NemotronAsrRuntime.Linear(_runtime.BlockWeightsCore[i].PosW, rows, posLen, null, projected[i]);
+            ConformerAsrRuntime.Linear(_runtime.BlockWeightsCore[i].PosW, rows, posLen, null, projected[i]);
         }
 
         _posProjection[posLen] = projected;
         return projected;
     }
 
-    private float[] StreamBlock(float[] x, int t, NemotronAsrRuntime.BlockWeights b,
+    private float[] StreamBlock(float[] x, int t, ConformerAsrRuntime.BlockWeights b,
         StreamLayerCache cache, float[] pos, int tVirtual)
     {
         int d = _cfg.DModel;
@@ -365,18 +369,18 @@ public sealed class NemotronStreamingSession : IDisposable
 
         long b0 = Profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         // FF1 (half residual).
-        NemotronAsrRuntime.LayerNorm(x, t, d, b.NormFf1W, b.NormFf1B, s.Norm);
-        NemotronAsrRuntime.Linear(b.Ff1W1, s.Norm, t, null, s.Ffn);
-        for (int i = 0; i < t * _cfg.FfnDim; i++) s.Ffn[i] = NemotronAsrRuntime.Silu(s.Ffn[i]);
-        NemotronAsrRuntime.Linear(b.Ff1W2, s.Ffn, t, null, s.Proj);
+        ConformerAsrRuntime.LayerNorm(x, t, d, b.NormFf1W, b.NormFf1B, s.Norm);
+        ConformerAsrRuntime.Linear(b.Ff1W1, s.Norm, t, null, s.Ffn);
+        for (int i = 0; i < t * _cfg.FfnDim; i++) s.Ffn[i] = ConformerAsrRuntime.Silu(s.Ffn[i]);
+        ConformerAsrRuntime.Linear(b.Ff1W2, s.Ffn, t, null, s.Proj);
         for (int i = 0; i < length; i++) x[i] += 0.5f * s.Proj[i];
         long b1 = Profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
 
         // Relative-position attention over the cached window plus this chunk.
-        NemotronAsrRuntime.LayerNorm(x, t, d, b.NormAttnW, b.NormAttnB, s.Norm);
-        NemotronAsrRuntime.Linear(b.QW, s.Norm, t, null, s.Q);
-        NemotronAsrRuntime.Linear(b.KW, s.Norm, t, null, s.KeyNew);
-        NemotronAsrRuntime.Linear(b.VW, s.Norm, t, null, s.ValueNew);
+        ConformerAsrRuntime.LayerNorm(x, t, d, b.NormAttnW, b.NormAttnB, s.Norm);
+        ConformerAsrRuntime.Linear(b.QW, s.Norm, t, null, s.Q);
+        ConformerAsrRuntime.Linear(b.KW, s.Norm, t, null, s.KeyNew);
+        ConformerAsrRuntime.Linear(b.VW, s.Norm, t, null, s.ValueNew);
 
         Array.Copy(cache.Key, 0, s.Keys, 0, _leftContext * d);
         Array.Copy(s.KeyNew, 0, s.Keys, _leftContext * d, length);
@@ -385,7 +389,7 @@ public sealed class NemotronStreamingSession : IDisposable
 
         Attention(s.Q, t, b, s.Keys, s.Values, tVirtual, pos, s.Attn);
 
-        NemotronAsrRuntime.Linear(b.OutW, s.Attn, t, null, s.Proj);
+        ConformerAsrRuntime.Linear(b.OutW, s.Attn, t, null, s.Proj);
         for (int i = 0; i < length; i++) x[i] += s.Proj[i];
 
         Rotate(cache.Key, s.KeyNew, t, d);
@@ -393,25 +397,25 @@ public sealed class NemotronStreamingSession : IDisposable
         long b2 = Profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
 
         // Convolution module with the last (kernel-1) post-GLU frames cached.
-        NemotronAsrRuntime.LayerNorm(x, t, d, b.NormConvW, b.NormConvB, s.Norm);
-        NemotronAsrRuntime.Linear(b.ConvPw1W, s.Norm, t, null, s.Pw1);
+        ConformerAsrRuntime.LayerNorm(x, t, d, b.NormConvW, b.NormConvB, s.Norm);
+        ConformerAsrRuntime.Linear(b.ConvPw1W, s.Norm, t, null, s.Pw1);
         for (int ti = 0; ti < t; ti++)
             for (int di = 0; di < d; di++)
                 s.Glu[ti * d + di] = s.Pw1[ti * 2 * d + di]
-                    * NemotronAsrRuntime.Sigmoid(s.Pw1[ti * 2 * d + d + di]);
+                    * ConformerAsrRuntime.Sigmoid(s.Pw1[ti * 2 * d + d + di]);
 
         ConvModule(s.Glu, t, b, cache.Conv);
         for (int i = 0; i < length; i++) x[i] += s.Conv[i];
         long b3 = Profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
 
         // FF2 (half residual) and the block norm.
-        NemotronAsrRuntime.LayerNorm(x, t, d, b.NormFf2W, b.NormFf2B, s.Norm);
-        NemotronAsrRuntime.Linear(b.Ff2W1, s.Norm, t, null, s.Ffn);
-        for (int i = 0; i < t * _cfg.FfnDim; i++) s.Ffn[i] = NemotronAsrRuntime.Silu(s.Ffn[i]);
-        NemotronAsrRuntime.Linear(b.Ff2W2, s.Ffn, t, null, s.Proj);
+        ConformerAsrRuntime.LayerNorm(x, t, d, b.NormFf2W, b.NormFf2B, s.Norm);
+        ConformerAsrRuntime.Linear(b.Ff2W1, s.Norm, t, null, s.Ffn);
+        for (int i = 0; i < t * _cfg.FfnDim; i++) s.Ffn[i] = ConformerAsrRuntime.Silu(s.Ffn[i]);
+        ConformerAsrRuntime.Linear(b.Ff2W2, s.Ffn, t, null, s.Proj);
         for (int i = 0; i < length; i++) x[i] += 0.5f * s.Proj[i];
 
-        NemotronAsrRuntime.LayerNorm(x, t, d, b.NormOutW, b.NormOutB, s.Norm);
+        ConformerAsrRuntime.LayerNorm(x, t, d, b.NormOutW, b.NormOutB, s.Norm);
         Array.Copy(s.Norm, x, length);
         if (Profile)
         {
@@ -424,7 +428,7 @@ public sealed class NemotronStreamingSession : IDisposable
         return x;
     }
 
-    private void Attention(float[] q, int t, NemotronAsrRuntime.BlockWeights b,
+    private void Attention(float[] q, int t, ConformerAsrRuntime.BlockWeights b,
         float[] keys, float[] values, int tVirtual, float[] pos, float[] output)
     {
         int d = _cfg.DModel;
@@ -498,7 +502,7 @@ public sealed class NemotronStreamingSession : IDisposable
         }
     }
 
-    private void ConvModule(float[] glu, int t, NemotronAsrRuntime.BlockWeights b, float[] convCache)
+    private void ConvModule(float[] glu, int t, ConformerAsrRuntime.BlockWeights b, float[] convCache)
     {
         int d = _cfg.DModel;
         int kernel = _cfg.ConvKernel;
@@ -521,9 +525,9 @@ public sealed class NemotronStreamingSession : IDisposable
                 s.Depthwise[ti * d + di] = (float)sum;
             }
 
-        NemotronAsrRuntime.LayerNorm(s.Depthwise, t, d, b.ConvNormW, b.ConvNormB, s.Norm);
-        for (int i = 0; i < t * d; i++) s.Norm[i] = NemotronAsrRuntime.Silu(s.Norm[i]);
-        NemotronAsrRuntime.Linear(b.ConvPw2W, s.Norm, t, null, s.Conv);
+        ConformerAsrRuntime.LayerNorm(s.Depthwise, t, d, b.ConvNormW, b.ConvNormB, s.Norm);
+        for (int i = 0; i < t * d; i++) s.Norm[i] = ConformerAsrRuntime.Silu(s.Norm[i]);
+        ConformerAsrRuntime.Linear(b.ConvPw2W, s.Norm, t, null, s.Conv);
 
         if (t >= cacheFrames)
         {
@@ -553,16 +557,16 @@ public sealed class NemotronStreamingSession : IDisposable
     private void DecodeFrames(float[] prompted, int t)
     {
         int d = _cfg.DModel;
-        NemotronAsrRuntime.DecoderWeights decoder = _runtime.DecoderWeightsCore;
+        ConformerAsrRuntime.DecoderWeights decoder = _runtime.DecoderWeightsCore;
         for (int ti = 0; ti < t; ti++)
         {
-            NemotronAsrRuntime.LinearAt(decoder.JointEncW, prompted, ti * d, decoder.JointEncB, _encProj);
+            ConformerAsrRuntime.LinearAt(decoder.JointEncW, prompted, ti * d, decoder.JointEncB, _encProj);
             for (int step = 0; step < _cfg.MaxSymbolsPerStep; step++)
             {
-                NemotronAsrRuntime.Linear(decoder.JointPredW, _predictor.Hidden, 1, decoder.JointPredB, _predProj);
+                ConformerAsrRuntime.Linear(decoder.JointPredW, _predictor.Hidden, 1, decoder.JointPredB, _predProj);
                 for (int i = 0; i < _joined.Length; i++)
                     _joined[i] = MathF.Max(0f, _encProj[i] + _predProj[i]);
-                NemotronAsrRuntime.Linear(decoder.JointOutW, _joined, 1, decoder.JointOutB, _logits);
+                ConformerAsrRuntime.Linear(decoder.JointOutW, _joined, 1, decoder.JointOutB, _logits);
 
                 int best = 0;
                 float bestValue = _logits[0];

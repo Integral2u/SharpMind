@@ -6,13 +6,16 @@ namespace SharpMind.Model.Asr;
 /// Frontend geometry for the Nemotron mel extractor. Defaults are the values the
 /// checkpoint ships (16 kHz, 25 ms / 10 ms, n_fft 512, 128 mels).
 /// </summary>
-public sealed record NemotronMelOptions
+public sealed record AsrMelOptions
 {
     public int NumMels { get; init; } = 128;
     public int NFft { get; init; } = 512;
     public int HopLength { get; init; } = 160;
     public int WinLength { get; init; } = 400;
     public float Preemphasis { get; init; } = 0.97f;
+
+    /// <summary>NeMo per-feature normalize: zero-mean/unit-variance per mel bin.</summary>
+    public bool NormalizePerFeature { get; init; }
 
     /// <summary>
     /// NeMo's <c>waveforms_lens / hop_length</c> frame count. The centred trailing
@@ -28,14 +31,14 @@ public sealed record NemotronMelOptions
 /// spectrum, and NeMo's unnormalised <c>log(x + 2^-24)</c>. Dither is a
 /// training-only step and is skipped.
 /// </summary>
-public static class NemotronMel
+public static class AsrMel
 {
     private const float LogEps = 5.9604644775390625e-08f;   // 2^-24
 
-    public static float[] Compute(ReadOnlySpan<float> pcm, NemotronMelOptions? options, float[] filterbank)
+    public static float[] Compute(ReadOnlySpan<float> pcm, AsrMelOptions? options, float[] filterbank)
     {
         ArgumentNullException.ThrowIfNull(filterbank);
-        options ??= new NemotronMelOptions();
+        options ??= new AsrMelOptions();
 
         int nFrames = options.FrameCount(pcm.Length);
         if (nFrames <= 0) return [];
@@ -82,6 +85,35 @@ public static class NemotronMel
             }
         }
 
+        if (options.NormalizePerFeature && nFrames > 1)
+            NormalizePerFeature(output, nFrames, options.NumMels);
+
         return output;
+    }
+
+    /// <summary>
+    /// NeMo's normalize_batch: per mel bin, subtract the time mean and divide by
+    /// (std + 1e-5), with Bessel's correction over frames.
+    /// </summary>
+    private static void NormalizePerFeature(float[] mel, int frames, int mels)
+    {
+        for (int m = 0; m < mels; m++)
+        {
+            double sum = 0;
+            for (int t = 0; t < frames; t++) sum += mel[t * mels + m];
+            double mean = sum / frames;
+
+            double squares = 0;
+            for (int t = 0; t < frames; t++)
+            {
+                double delta = mel[t * mels + m] - mean;
+                squares += delta * delta;
+            }
+
+            double deviation = Math.Sqrt(squares / (frames - 1));
+            float inverse = (float)(1.0 / (deviation + 1e-5));
+            for (int t = 0; t < frames; t++)
+                mel[t * mels + m] = (float)((mel[t * mels + m] - mean) * inverse);
+        }
     }
 }
