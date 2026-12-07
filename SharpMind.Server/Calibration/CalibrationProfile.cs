@@ -82,5 +82,5 @@ public sealed record CalibrationRequest(
     int LoadTimeoutSeconds = 300,
     int RequestTimeoutSeconds = 300,
     int MaxTokens = 48,
-    double P95BudgetMs = 8000,
+    double P95BudgetMs = 4000,
     double MemoryHeadroom = 0.70);

@@ -229,7 +229,7 @@ public sealed class CalibrationRunner
         CancellationToken ct)
     {
         var candidate = new CalibrationCandidate(
-            "standard", cache, concurrency, Math.Max(8, concurrency * 2), false);
+            "standard", cache, concurrency, Math.Max(4, concurrency * 2), false);
         string baseUrl = $"http://127.0.0.1:{port}";
         var log = new StringBuilder();
         Process? process = null;
@@ -299,7 +299,7 @@ public sealed class CalibrationRunner
             .OrderByDescending(r => r.Sample.TokensPerSecond)
             .ToList();
         if (eligible.Count > 0)
-            return (eligible[0], "fastest candidate with a passing tool call and quality guard");
+            return (FastestWithinNoise(eligible), "fastest within 5% (lower RSS preferred) with a passing tool call and quality guard");
 
         var loaded = runs
             .Where(r => r.Sample.Loaded)
@@ -315,9 +315,9 @@ public sealed class CalibrationRunner
             .Where(r => !NeedsQualityGuard(r.Candidate.KvCache) || r.Sample.QualityPass)
             .ToList();
         if (safe.Count > 0)
-            return (safe[0], "no candidate passed the tool probe; fastest quality-safe candidate");
+            return (FastestWithinNoise(safe), "no candidate passed the tool probe; fastest quality-safe candidate within 5% (lower RSS preferred)");
 
-        return (loaded[0], "no candidate passed the tool probe or quality guard; fastest loaded candidate");
+        return (FastestWithinNoise(loaded), "no candidate passed the tool probe or quality guard; fastest loaded candidate within 5% (lower RSS preferred)");
     }
 
     private static CalibrationSample? ChooseConcurrency(
@@ -336,12 +336,44 @@ public sealed class CalibrationRunner
         long memoryLimit = request.MemoryHeadroom <= 0
             ? long.MaxValue
             : (long)(memory * request.MemoryHeadroom);
-        var withinBudget = noRejections
+        // More concurrency on a CPU-bound host mostly buys latency, not throughput.
+        // Stop at the knee: p95 may not exceed twice the single-request latency.
+        var byConcurrency = noRejections.OrderBy(s => s.MaxConcurrent).ToList();
+        double baselineP95 = byConcurrency[0].P95LatencyMs;
+        double latencyLimit = baselineP95 > 0
+            ? Math.Min(request.P95BudgetMs, baselineP95 * 2.0)
+            : request.P95BudgetMs;
+
+        var withinKnee = byConcurrency
+            .Where(s => s.P95LatencyMs <= latencyLimit && s.RssBytes <= memoryLimit)
+            .ToList();
+        if (withinKnee.Count > 0)
+        {
+            double fastest = withinKnee.Max(s => s.TokensPerSecond);
+            // Inside the noise band, take the extra capacity (higher concurrency)
+            // rather than the marginally faster single slot.
+            return withinKnee
+                .Where(s => s.TokensPerSecond >= fastest * 0.95)
+                .OrderByDescending(s => s.MaxConcurrent)
+                .ThenByDescending(s => s.TokensPerSecond)
+                .First();
+        }
+
+        return byConcurrency
             .Where(s => s.P95LatencyMs <= request.P95BudgetMs && s.RssBytes <= memoryLimit)
             .OrderByDescending(s => s.TokensPerSecond)
-            .ToList();
-        return withinBudget.FirstOrDefault()
+            .FirstOrDefault()
             ?? noRejections.OrderByDescending(s => s.TokensPerSecond).First();
+    }
+
+    private static CandidateRun FastestWithinNoise(IReadOnlyList<CandidateRun> candidates)
+    {
+        double fastest = candidates.Max(r => r.Sample.TokensPerSecond);
+        return candidates
+            .Where(r => r.Sample.TokensPerSecond >= fastest * 0.95)
+            .OrderBy(r => r.Sample.RssBytes)
+            .ThenByDescending(r => r.Sample.TokensPerSecond)
+            .First();
     }
 
     private static bool NeedsQualityGuard(string cache) =>

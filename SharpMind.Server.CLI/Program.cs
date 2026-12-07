@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using SharpMind.Inference;
@@ -19,6 +20,8 @@ string? calibrateReportToken = null;
 string profileProvider = "unknown";
 string profileInstance = "unknown";
 string profileGpu = "none";
+double calibrateP95Budget = 4000;
+double calibrateMemoryHeadroom = 0.70;
 
 for (int i = 0; i < cliArgs.Length; i++)
 {
@@ -53,6 +56,16 @@ for (int i = 0; i < cliArgs.Length; i++)
             break;
         case "--profile-gpu" when i + 1 < cliArgs.Length:
             profileGpu = cliArgs[++i];
+            break;
+        case "--calibrate-p95-budget" when i + 1 < cliArgs.Length:
+            if (double.TryParse(cliArgs[++i], NumberStyles.Float, CultureInfo.InvariantCulture, out var p95)
+                && p95 > 0)
+                calibrateP95Budget = p95;
+            break;
+        case "--calibrate-memory-headroom" when i + 1 < cliArgs.Length:
+            if (double.TryParse(cliArgs[++i], NumberStyles.Float, CultureInfo.InvariantCulture, out var headroom)
+                && headroom > 0 && headroom <= 1)
+                calibrateMemoryHeadroom = headroom;
             break;
         case "--no-files":
             options.DisableFileIO = true;
@@ -160,7 +173,9 @@ if (calibrateMode)
         Gpu: profileGpu,
         OutputPath: calibrateOutput,
         ReportUrl: calibrateReportUrl,
-        ReportToken: calibrateReportToken);
+        ReportToken: calibrateReportToken,
+        P95BudgetMs: calibrateP95Budget,
+        MemoryHeadroom: calibrateMemoryHeadroom);
 
     using var calibrationCts = new CancellationTokenSource();
     Console.CancelKeyPress += (_, e) =>
@@ -878,6 +893,13 @@ static void PrintUsage()
                             POST the profile JSON to the director.
       --calibrate-report-token <token>
                             Bearer token for the report.
+      --calibrate-p95-budget <ms>
+                            Latency ceiling for concurrency selection (default
+                            4000; the knee also caps p95 at 2x the single-request
+                            latency).
+      --calibrate-memory-headroom <0..1>
+                            Maximum fraction of host memory the profile may use
+                            (default 0.70).
       --stop                Shut down a running service and exit
       --nocli               Process args and exit without interactive REPL
                             (default: shut down service we started on exit)
