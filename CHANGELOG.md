@@ -54,6 +54,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   text-to-speech runtime." on the shared samples) with the Nemotron transcripts
   unchanged. The predictor now starts from NeMo's zero embedding rather than the
   blank token.
+
+- **Parakeet TDT-CTC and the `parakeet` GGUF convention** - the runtime also
+  reads transcribe.cpp / CrispASR checkpoints (`stt.parakeet.*` and
+  `parakeet.*` keys): 512- or 1024-wide encoders, 80-bin frontends with a
+  generated Slaney filterbank, generated sinusoidal positions, per-layer
+  attention/FFN/conv biases, one- and two-layer predictors, a single fused LSTM
+  bias, and the `[1, in, out]` CTC tensor layout. `AsrDecodeMode.Ctc` greedily
+  decodes the auxiliary CTC head on hybrid checkpoints (the default stays TDT),
+  and `AsrTensorNames` resolves the three naming conventions
+  (`self_attn.linear_q` / `attn.linear_q` / `attn.q`, ...). Verified with
+  `parakeet-tdt_ctc-110m` (both handy-computer and CrispASR Q8_0) and
+  `parakeet-tdt_ctc-1.1b`: "Hello world." and "Hello from the new text to
+  speech runtime." on the shared clips, with TDT and CTC heads agreeing.
   Sessions expose append-only `Words` spans plus `CommittedSeconds` for caption
   UIs, and the batch path gained `TranscribeWithWords` for the same spans over a
   whole file. Timestamps come from the encoder frame that emitted each token, so

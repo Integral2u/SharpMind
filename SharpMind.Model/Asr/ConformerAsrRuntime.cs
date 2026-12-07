@@ -40,16 +40,20 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
         {
             _cfg = ConformerAsrConfig.Load(_reader.Meta);
             if (!_cfg.IsAsrGguf(_reader.Meta))
-                throw new NotSupportedException("Not a conformer ASR GGUF (general.architecture != asr).");
-            if (_cfg.DModel != 1024 || _cfg.NumHeads != 8 || _cfg.ConvKernel != 9)
+                throw new NotSupportedException("Not a conformer ASR GGUF (general.architecture is not asr/parakeet).");
+            if (_cfg.DModel % _cfg.NumHeads != 0)
                 throw new NotSupportedException(
-                    $"Unsupported conformer geometry d_model={_cfg.DModel}, heads={_cfg.NumHeads}, conv={_cfg.ConvKernel}.");
+                    $"d_model {_cfg.DModel} is not divisible by {_cfg.NumHeads} heads.");
 
-            _melFilterbank = _reader.ReadFloat32("preprocessor.fb");
-            _posTable = _reader.ReadFloat32("encoder.pos_enc.pe");
-            _pre = PreEncodeWeights.Load(_reader);
+            _melFilterbank = _reader.TryGetInfo("preprocessor.fb", out _)
+                ? _reader.ReadFloat32("preprocessor.fb")
+                : BuildMelFilterbank(_cfg);
+            _posTable = _reader.TryGetInfo("encoder.pos_enc.pe", out _)
+                ? _reader.ReadFloat32("encoder.pos_enc.pe")
+                : BuildPositionTable(_cfg);
+            _pre = PreEncodeWeights.Load(_reader, _cfg);
             _blocks = new BlockWeights[_cfg.NumLayers];
-            for (int i = 0; i < _blocks.Length; i++) _blocks[i] = BlockWeights.Load(_reader, i);
+            for (int i = 0; i < _blocks.Length; i++) _blocks[i] = BlockWeights.Load(_reader, _cfg, i);
             _prompt = _cfg.HasPrompt ? PromptWeights.Load(_reader) : null;
             _decoder = DecoderWeights.Load(_reader, _cfg);
 
@@ -57,10 +61,15 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
             CheckWeight(_decoder.JointEncW, _cfg.DModel, _cfg.JointDim, "joint enc");
             CheckWeight(_decoder.JointPredW, _cfg.PredHidden, _cfg.JointDim, "joint pred");
             CheckWeight(_decoder.JointOutW, _cfg.JointDim, _cfg.JointOutputs, "joint out");
-            CheckWeight(_decoder.Lstm0Wih, _cfg.PredEmbedDim, 4 * _cfg.PredHidden, "lstm0 ih");
-            CheckWeight(_decoder.Lstm0Whh, _cfg.PredHidden, 4 * _cfg.PredHidden, "lstm0 hh");
-            CheckWeight(_decoder.Lstm1Wih, _cfg.PredHidden, 4 * _cfg.PredHidden, "lstm1 ih");
-            CheckWeight(_decoder.Lstm1Whh, _cfg.PredHidden, 4 * _cfg.PredHidden, "lstm1 hh");
+            CheckWeight(_decoder.Wih[0], _cfg.PredEmbedDim, 4 * _cfg.PredHidden, "lstm0 ih");
+            CheckWeight(_decoder.Whh[0], _cfg.PredHidden, 4 * _cfg.PredHidden, "lstm0 hh");
+            for (int l = 1; l < _decoder.Wih.Length; l++)
+            {
+                CheckWeight(_decoder.Wih[l], _cfg.PredHidden, 4 * _cfg.PredHidden, $"lstm{l} ih");
+                CheckWeight(_decoder.Whh[l], _cfg.PredHidden, 4 * _cfg.PredHidden, $"lstm{l} hh");
+            }
+            if (_decoder.CtcW is not null)
+                CheckWeight(_decoder.CtcW, _cfg.DModel, _decoder.CtcW.OutDim, "ctc");
             CheckWeight(_pre.OutW, _cfg.SubsamplingChannels * PreEncodeBins(_cfg), _cfg.DModel, "pre_encode out");
         }
         catch
@@ -171,7 +180,7 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
     {
         (float[] prompted, int frames) = Prepare(samples, language, cancellationToken);
         if (frames == 0) return "";
-        int[] tokens = Decode(prompted, frames, maxNewTokens, cancellationToken);
+        int[] tokens = DecodeFrames(prompted, frames, maxNewTokens, cancellationToken, null);
         return Detokenize(tokens);
     }
 
@@ -223,7 +232,7 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
         if (frames == 0) return ("", []);
 
         var tokenFrames = new List<int>();
-        int[] tokens = Decode(prompted, frames, maxNewTokens, cancellationToken, tokenFrames);
+        int[] tokens = DecodeFrames(prompted, frames, maxNewTokens, cancellationToken, tokenFrames);
         List<AsrWord> words = AsrWordBuilder.Build(
             tokens, tokenFrames, _cfg.Vocab, SecondsPerFrame);
         if (offsetSeconds > 0)
@@ -255,6 +264,42 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
 
     /// <summary>Audio seconds represented by one encoder frame (80 ms here).</summary>
     public double SecondsPerFrame => _cfg.HopLength * _cfg.SubsamplingFactor / (double)_cfg.SampleRate;
+
+    /// <summary>
+    /// Head used by the transcript methods. Defaults to the checkpoint's primary
+    /// transducer; <see cref="AsrDecodeMode.Ctc"/> selects the auxiliary CTC head
+    /// on hybrid checkpoints.
+    /// </summary>
+    public AsrDecodeMode DecodeMode { get; set; } = AsrDecodeMode.Default;
+
+    private int[] DecodeFrames(float[] prompted, int frames, int maxNewTokens,
+        CancellationToken cancellationToken, List<int>? tokenFrames)
+        => DecodeMode == AsrDecodeMode.Ctc
+            ? DecodeCtc(prompted, frames, cancellationToken, tokenFrames)
+            : Decode(prompted, frames, maxNewTokens, cancellationToken, tokenFrames);
+
+    private int[] DecodeCtc(float[] enc, int frames, CancellationToken cancellationToken,
+        List<int>? tokenFrames)
+    {
+        AsrWeight weight = _decoder.CtcW
+            ?? throw new NotSupportedException("This checkpoint has no CTC head.");
+        var logits = new float[weight.OutDim];
+        var tokens = new List<int>();
+        int previous = -1;
+        for (int t = 0; t < frames; t++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            LinearAt(weight, enc, t * _cfg.DModel, _decoder.CtcB, logits);
+            int best = ArgMax(logits, 0, logits.Length);
+            if (best != _cfg.BlankId && best != previous)
+            {
+                tokens.Add(best);
+                tokenFrames?.Add(t);
+            }
+            previous = best;
+        }
+        return [.. tokens];
+    }
 
     public string TranscribeWav(string path, string language = "English",
         int maxNewTokens = 256, CancellationToken cancellationToken = default)
@@ -296,13 +341,12 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
             yield return _prompt.W0;
             yield return _prompt.W2;
         }
-        yield return _decoder.Lstm0Wih;
-        yield return _decoder.Lstm0Whh;
-        yield return _decoder.Lstm1Wih;
-        yield return _decoder.Lstm1Whh;
+        foreach (AsrWeight weight in _decoder.Wih) yield return weight;
+        foreach (AsrWeight weight in _decoder.Whh) yield return weight;
         yield return _decoder.JointEncW;
         yield return _decoder.JointPredW;
         yield return _decoder.JointOutW;
+        if (_decoder.CtcW is not null) yield return _decoder.CtcW;
     }
 
     // ------------------------------------------------------------------
@@ -339,11 +383,11 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
         int c = 1;
         int pad = _cfg.CausalPreEncode ? 2 : 1;
         bool causal = _cfg.CausalPreEncode;
-        (x, f, h) = Conv2D(x, f, h, c, _pre.Conv0W, 256, 3, 2, pad, _pre.Conv0B, true, causal);
-        (x, f, h) = DepthwiseConv2D(x, f, h, c = 256, _pre.Conv2W, 3, 2, pad, _pre.Conv2B, false, causal);
-        (x, f, h) = Conv2D(x, f, h, c, _pre.Conv3W, 256, 1, 1, 0, _pre.Conv3B, true, causal);
+        (x, f, h) = Conv2D(x, f, h, c, _pre.Conv0W, _cfg.SubsamplingChannels, 3, 2, pad, _pre.Conv0B, true, causal);
+        (x, f, h) = DepthwiseConv2D(x, f, h, c = _cfg.SubsamplingChannels, _pre.Conv2W, 3, 2, pad, _pre.Conv2B, false, causal);
+        (x, f, h) = Conv2D(x, f, h, c, _pre.Conv3W, _cfg.SubsamplingChannels, 1, 1, 0, _pre.Conv3B, true, causal);
         (x, f, h) = DepthwiseConv2D(x, f, h, c, _pre.Conv5W, 3, 2, pad, _pre.Conv5B, false, causal);
-        (x, f, h) = Conv2D(x, f, h, c, _pre.Conv6W, 256, 1, 1, 0, _pre.Conv6B, true, causal);
+        (x, f, h) = Conv2D(x, f, h, c, _pre.Conv6W, _cfg.SubsamplingChannels, 1, 1, 0, _pre.Conv6B, true, causal);
 
         // Flatten (C slow, F fast) per time frame.
         int flatDim = c * f;
@@ -366,10 +410,10 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
         // FF1 (half residual).
         LayerNorm(x, t, d, b.NormFf1W, b.NormFf1B, tmp);
         var ffn = new float[t * _cfg.FfnDim];
-        Linear(b.Ff1W1, tmp, t, null, ffn);
+        Linear(b.Ff1W1, tmp, t, b.Ff1B1, ffn);
         for (int i = 0; i < ffn.Length; i++) ffn[i] = Silu(ffn[i]);
         var ffn2 = new float[t * d];
-        Linear(b.Ff1W2, ffn, t, null, ffn2);
+        Linear(b.Ff1W2, ffn, t, b.Ff1B2, ffn2);
         for (int i = 0; i < x.Length; i++) x[i] += 0.5f * ffn2[i];
 
         // Relative-position self-attention with chunked-limited mask.
@@ -384,9 +428,9 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
 
         // FF2 (half residual).
         LayerNorm(x, t, d, b.NormFf2W, b.NormFf2B, tmp);
-        Linear(b.Ff2W1, tmp, t, null, ffn);
+        Linear(b.Ff2W1, tmp, t, b.Ff2B1, ffn);
         for (int i = 0; i < ffn.Length; i++) ffn[i] = Silu(ffn[i]);
-        Linear(b.Ff2W2, ffn, t, null, ffn2);
+        Linear(b.Ff2W2, ffn, t, b.Ff2B2, ffn2);
         for (int i = 0; i < x.Length; i++) x[i] += 0.5f * ffn2[i];
 
         // Final block norm.
@@ -400,9 +444,9 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
         var q = new float[t * d];
         var k = new float[t * d];
         var v = new float[t * d];
-        Linear(b.QW, x, t, null, q);
-        Linear(b.KW, x, t, null, k);
-        Linear(b.VW, x, t, null, v);
+        Linear(b.QW, x, t, b.QB, q);
+        Linear(b.KW, x, t, b.KB, k);
+        Linear(b.VW, x, t, b.VB, v);
 
         int posLen = 2 * t - 1;
         int tableRows = _posTable.Length / d;
@@ -484,7 +528,7 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
         }
 
         var projected = new float[t * d];
-        Linear(b.OutW, output, t, null, projected);
+        Linear(b.OutW, output, t, b.OutB, projected);
         return projected;
     }
 
@@ -492,7 +536,7 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
     {
         int d = _cfg.DModel;
         var pw1 = new float[t * 2 * d];
-        Linear(b.ConvPw1W, x, t, null, pw1);
+        Linear(b.ConvPw1W, x, t, b.ConvPw1B, pw1);
         var glu = new float[t * d];
         for (int ti = 0; ti < t; ti++)
             for (int di = 0; di < d; di++)
@@ -505,7 +549,7 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
         for (int ti = 0; ti < t; ti++)
             for (int di = 0; di < d; di++)
             {
-                double sum = 0;
+                double sum = b.ConvDwB is null ? 0 : b.ConvDwB[di];
                 for (int ki = 0; ki < kernel; ki++)
                 {
                     int src = ti - padLeft + ki;
@@ -528,7 +572,7 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
         }
         for (int i = 0; i < norm.Length; i++) norm[i] = Silu(norm[i]);
         var pw2 = new float[t * d];
-        Linear(b.ConvPw2W, norm, t, null, pw2);
+        Linear(b.ConvPw2W, norm, t, b.ConvPw2B, pw2);
         return pw2;
     }
 
@@ -545,7 +589,7 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
             cat[ti * (d + p) + d + promptId] = 1f;
         }
 
-        var hidden = new float[t * 2048];
+        var hidden = new float[t * _prompt!.W0.OutDim];
         Linear(_prompt!.W0, cat, t, _prompt.B0, hidden);
         for (int i = 0; i < hidden.Length; i++) hidden[i] = MathF.Max(0f, hidden[i]);
         var output = new float[t * d];
@@ -671,17 +715,23 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
     {
         private readonly ConformerAsrConfig _cfg;
         private readonly DecoderWeights _w;
-        private readonly float[] _h0, _c0, _h1, _c1;
+        private readonly float[][] _h, _c;
         private readonly float[] _emb, _gates, _recurrent;
-        public float[] Hidden => _h1;
+        public float[] Hidden => _h[^1];
 
         public PredictorState(ConformerAsrConfig cfg, DecoderWeights w)
         {
             _cfg = cfg;
             _w = w;
             int p = cfg.PredHidden;
-            _h0 = new float[p]; _c0 = new float[p];
-            _h1 = new float[p]; _c1 = new float[p];
+            int layers = w.Wih.Length;
+            _h = new float[layers][];
+            _c = new float[layers][];
+            for (int l = 0; l < layers; l++)
+            {
+                _h[l] = new float[p];
+                _c[l] = new float[p];
+            }
             _emb = new float[cfg.PredEmbedDim];
             _gates = new float[4 * p];
             _recurrent = new float[4 * p];
@@ -689,7 +739,7 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
 
         public void Step(int token)
         {
-            int e = _cfg.PredEmbedDim, p = _cfg.PredHidden;
+            int e = _cfg.PredEmbedDim;
             if (token < 0)
             {
                 // NeMo's start state feeds a zero embedding, not the blank token.
@@ -701,17 +751,21 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
                 Array.Copy(_w.Embed, (long)token * e, _emb, 0, e);
             }
 
-            LstmLayer(_emb, _h0, _c0, 0);
-            LstmLayer(_h0, _h1, _c1, 1);
+            float[] input = _emb;
+            for (int layer = 0; layer < _h.Length; layer++)
+            {
+                LstmLayer(input, _h[layer], _c[layer], layer);
+                input = _h[layer];
+            }
         }
 
         private void LstmLayer(float[] input, float[] h, float[] c, int layer)
         {
             int p = _cfg.PredHidden, four = 4 * p;
-            AsrWeight wih = layer == 0 ? _w.Lstm0Wih : _w.Lstm1Wih;
-            AsrWeight whh = layer == 0 ? _w.Lstm0Whh : _w.Lstm1Whh;
-            float[] bih = layer == 0 ? _w.Lstm0Bih : _w.Lstm1Bih;
-            float[] bhh = layer == 0 ? _w.Lstm0Bhh : _w.Lstm1Bhh;
+            AsrWeight wih = _w.Wih[layer];
+            AsrWeight whh = _w.Whh[layer];
+            float[] bih = _w.Bih[layer];
+            float[] bhh = _w.Bhh[layer];
 
             wih.Multiply(input, 0, 1, bih, _gates);
             whh.Multiply(h, 0, 1, bhh, _recurrent);
@@ -866,6 +920,49 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
     internal static float Silu(float x) => x / (1f + MathF.Exp(-x));
     internal static float Sigmoid(float x) => 1f / (1f + MathF.Exp(-x));
 
+    private static float[] BuildMelFilterbank(ConformerAsrConfig cfg)
+    {
+        int freq = cfg.NFft / 2 + 1;
+        double[][] filters = LogMelSpectrogram.BuildSlaneyFilters(new LogMelOptions
+        {
+            SampleRate = cfg.SampleRate,
+            MelBins = cfg.NumMels,
+            NFft = cfg.NFft,
+            FMin = 0,
+            FMax = 0,
+        });
+        var flat = new float[cfg.NumMels * freq];
+        for (int m = 0; m < cfg.NumMels; m++)
+            for (int f = 0; f < freq; f++)
+                flat[m * freq + f] = (float)filters[m][f];
+        return flat;
+    }
+
+    private static float[] BuildPositionTable(ConformerAsrConfig cfg)
+    {
+        int d = cfg.DModel;
+        int rows = 2 * cfg.PosEmbMaxLen - 1;
+        int center = cfg.PosEmbMaxLen - 1;
+        var table = new float[(long)rows * d];
+        var divisors = new double[d / 2];
+        double ln10000 = Math.Log(10000.0);
+        for (int k = 0; k < divisors.Length; k++)
+            divisors[k] = Math.Exp(2 * k * (-ln10000 / d));
+
+        for (int i = 0; i < rows; i++)
+        {
+            double position = center - i;
+            long offset = (long)i * d;
+            for (int k = 0; k < divisors.Length; k++)
+            {
+                double angle = position * divisors[k];
+                table[offset + 2 * k] = (float)Math.Sin(angle);
+                table[offset + 2 * k + 1] = (float)Math.Cos(angle);
+            }
+        }
+        return table;
+    }
+
     internal static int PreEncodeBins(ConformerAsrConfig cfg)
     {
         int bins = cfg.FeatIn;
@@ -896,63 +993,124 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
         float[] Conv3W, float[] Conv3B, float[] Conv5W, float[] Conv5B,
         float[] Conv6W, float[] Conv6B, AsrWeight OutW, float[] OutB)
     {
-        public static PreEncodeWeights Load(GgufTensorReader r) => new(
-            r.ReadFloat32("encoder.pre_encode.conv.0.weight"), r.ReadFloat32("encoder.pre_encode.conv.0.bias"),
-            r.ReadFloat32("encoder.pre_encode.conv.2.weight"), r.ReadFloat32("encoder.pre_encode.conv.2.bias"),
-            r.ReadFloat32("encoder.pre_encode.conv.3.weight"), r.ReadFloat32("encoder.pre_encode.conv.3.bias"),
-            r.ReadFloat32("encoder.pre_encode.conv.5.weight"), r.ReadFloat32("encoder.pre_encode.conv.5.bias"),
-            r.ReadFloat32("encoder.pre_encode.conv.6.weight"), r.ReadFloat32("encoder.pre_encode.conv.6.bias"),
-            AsrWeight.Load(r, "encoder.pre_encode.out.weight"), r.ReadFloat32("encoder.pre_encode.out.bias"));
+        public static PreEncodeWeights Load(GgufTensorReader r, ConformerAsrConfig cfg)
+        {
+            string p = cfg.Names.PrePrefix;
+            return new(
+                r.ReadFloat32(p + ".conv.0.weight"), r.ReadFloat32(p + ".conv.0.bias"),
+                r.ReadFloat32(p + ".conv.2.weight"), r.ReadFloat32(p + ".conv.2.bias"),
+                r.ReadFloat32(p + ".conv.3.weight"), r.ReadFloat32(p + ".conv.3.bias"),
+                r.ReadFloat32(p + ".conv.5.weight"), r.ReadFloat32(p + ".conv.5.bias"),
+                r.ReadFloat32(p + ".conv.6.weight"), r.ReadFloat32(p + ".conv.6.bias"),
+                AsrWeight.Load(r, p + ".out.weight"), r.ReadFloat32(p + ".out.bias"));
+        }
     }
 
-    internal sealed record BlockWeights(
-        float[] NormFf1W, float[] NormFf1B, AsrWeight Ff1W1, AsrWeight Ff1W2,
-        float[] NormAttnW, float[] NormAttnB, AsrWeight QW, AsrWeight KW, AsrWeight VW,
-        AsrWeight OutW, AsrWeight PosW, float[] PosBiasU, float[] PosBiasV,
-        float[] NormConvW, float[] NormConvB, AsrWeight ConvPw1W, float[] ConvDwW,
-        float[] ConvNormW, float[] ConvNormB, AsrWeight ConvPw2W,
-        float[] NormFf2W, float[] NormFf2B, AsrWeight Ff2W1, AsrWeight Ff2W2,
-        float[] NormOutW, float[] NormOutB)
+    internal sealed class BlockWeights
     {
-        public static BlockWeights Load(GgufTensorReader r, int i)
+        public required float[] NormFf1W { get; init; }
+        public required float[] NormFf1B { get; init; }
+        public required AsrWeight Ff1W1 { get; init; }
+        public required AsrWeight Ff1W2 { get; init; }
+        public float[]? Ff1B1 { get; init; }
+        public float[]? Ff1B2 { get; init; }
+        public required float[] NormAttnW { get; init; }
+        public required float[] NormAttnB { get; init; }
+        public required AsrWeight QW { get; init; }
+        public required AsrWeight KW { get; init; }
+        public required AsrWeight VW { get; init; }
+        public required AsrWeight OutW { get; init; }
+        public required AsrWeight PosW { get; init; }
+        public float[]? QB { get; init; }
+        public float[]? KB { get; init; }
+        public float[]? VB { get; init; }
+        public float[]? OutB { get; init; }
+        public required float[] PosBiasU { get; init; }
+        public required float[] PosBiasV { get; init; }
+        public required float[] NormConvW { get; init; }
+        public required float[] NormConvB { get; init; }
+        public required AsrWeight ConvPw1W { get; init; }
+        public float[]? ConvPw1B { get; init; }
+        public required float[] ConvDwW { get; init; }
+        public float[]? ConvDwB { get; init; }
+        public required float[] ConvNormW { get; init; }
+        public required float[] ConvNormB { get; init; }
+        public required AsrWeight ConvPw2W { get; init; }
+        public float[]? ConvPw2B { get; init; }
+        public required float[] NormFf2W { get; init; }
+        public required float[] NormFf2B { get; init; }
+        public required AsrWeight Ff2W1 { get; init; }
+        public required AsrWeight Ff2W2 { get; init; }
+        public float[]? Ff2B1 { get; init; }
+        public float[]? Ff2B2 { get; init; }
+        public required float[] NormOutW { get; init; }
+        public required float[] NormOutB { get; init; }
+
+        public static BlockWeights Load(GgufTensorReader r, ConformerAsrConfig cfg, int i)
         {
-            string p = $"encoder.layers.{i}.";
+            AsrTensorNames n = cfg.Names;
+            string p = n.LayerRoot(i);
+
             // The conv module's norm tensors are named batch_norm either way;
             // for the batch_norm variant the running stats must be fused into a
             // per-channel affine (NeMo eval mode) before the runtime multiplies.
-            float[] convNormW = r.ReadFloat32(p + "conv.batch_norm.weight");
-            float[] convNormB = r.ReadFloat32(p + "conv.batch_norm.bias");
-            if (r.TryGetInfo(p + "conv.batch_norm.running_mean", out _))
+            float[] convNormW = r.ReadFloat32(p + n.ConvNorm + ".weight");
+            float[] convNormB = r.ReadFloat32(p + n.ConvNorm + ".bias");
+            if (r.TryGetInfo(p + n.ConvNorm + ".running_mean", out _))
             {
-                float[] mean = r.ReadFloat32(p + "conv.batch_norm.running_mean");
-                float[] variance = r.ReadFloat32(p + "conv.batch_norm.running_var");
+                float[] mean = r.ReadFloat32(p + n.ConvNorm + ".running_mean");
+                float[] variance = r.ReadFloat32(p + n.ConvNorm + ".running_var");
                 for (int c = 0; c < convNormW.Length; c++)
                 {
                     convNormW[c] /= MathF.Sqrt(variance[c] + 1e-5f);
                     convNormB[c] -= mean[c] * convNormW[c];
                 }
             }
-            return new BlockWeights(
-                r.ReadFloat32(p + "norm_feed_forward1.weight"), r.ReadFloat32(p + "norm_feed_forward1.bias"),
-                AsrWeight.Load(r, p + "feed_forward1.linear1.weight"),
-                AsrWeight.Load(r, p + "feed_forward1.linear2.weight"),
-                r.ReadFloat32(p + "norm_self_att.weight"), r.ReadFloat32(p + "norm_self_att.bias"),
-                AsrWeight.Load(r, p + "self_attn.linear_q.weight"),
-                AsrWeight.Load(r, p + "self_attn.linear_k.weight"),
-                AsrWeight.Load(r, p + "self_attn.linear_v.weight"),
-                AsrWeight.Load(r, p + "self_attn.linear_out.weight"),
-                AsrWeight.Load(r, p + "self_attn.linear_pos.weight"),
-                r.ReadFloat32(p + "self_attn.pos_bias_u"), r.ReadFloat32(p + "self_attn.pos_bias_v"),
-                r.ReadFloat32(p + "norm_conv.weight"), r.ReadFloat32(p + "norm_conv.bias"),
-                AsrWeight.Load(r, p + "conv.pointwise_conv1.weight"),
-                r.ReadFloat32(p + "conv.depthwise_conv.weight"),
-                convNormW, convNormB,
-                AsrWeight.Load(r, p + "conv.pointwise_conv2.weight"),
-                r.ReadFloat32(p + "norm_feed_forward2.weight"), r.ReadFloat32(p + "norm_feed_forward2.bias"),
-                AsrWeight.Load(r, p + "feed_forward2.linear1.weight"),
-                AsrWeight.Load(r, p + "feed_forward2.linear2.weight"),
-                r.ReadFloat32(p + "norm_out.weight"), r.ReadFloat32(p + "norm_out.bias"));
+
+            return new BlockWeights
+            {
+                NormFf1W = r.ReadFloat32(p + n.NormFf1 + ".weight"),
+                NormFf1B = r.ReadFloat32(p + n.NormFf1 + ".bias"),
+                Ff1W1 = AsrWeight.Load(r, p + n.Ff1 + ".linear1.weight"),
+                Ff1W2 = AsrWeight.Load(r, p + n.Ff1 + ".linear2.weight"),
+                Ff1B1 = ReadBias(r, p + n.Ff1 + ".linear1.bias"),
+                Ff1B2 = ReadBias(r, p + n.Ff1 + ".linear2.bias"),
+                NormAttnW = r.ReadFloat32(p + n.NormAttn + ".weight"),
+                NormAttnB = r.ReadFloat32(p + n.NormAttn + ".bias"),
+                QW = AsrWeight.Load(r, p + n.AttnQ + ".weight"),
+                KW = AsrWeight.Load(r, p + n.AttnK + ".weight"),
+                VW = AsrWeight.Load(r, p + n.AttnV + ".weight"),
+                OutW = AsrWeight.Load(r, p + n.AttnOut + ".weight"),
+                PosW = AsrWeight.Load(r, p + n.AttnPos + ".weight"),
+                QB = ReadBias(r, p + n.AttnQ + ".bias"),
+                KB = ReadBias(r, p + n.AttnK + ".bias"),
+                VB = ReadBias(r, p + n.AttnV + ".bias"),
+                OutB = ReadBias(r, p + n.AttnOut + ".bias"),
+                PosBiasU = r.ReadFloat32(p + n.PosBiasU),
+                PosBiasV = r.ReadFloat32(p + n.PosBiasV),
+                NormConvW = r.ReadFloat32(p + n.NormConv + ".weight"),
+                NormConvB = r.ReadFloat32(p + n.NormConv + ".bias"),
+                ConvPw1W = AsrWeight.Load(r, p + n.ConvPw1 + ".weight"),
+                ConvPw1B = ReadBias(r, p + n.ConvPw1 + ".bias"),
+                ConvDwW = r.ReadFloat32(p + n.ConvDepthwise + ".weight"),
+                ConvDwB = ReadBias(r, p + n.ConvDepthwise + ".bias"),
+                ConvNormW = convNormW,
+                ConvNormB = convNormB,
+                ConvPw2W = AsrWeight.Load(r, p + n.ConvPw2 + ".weight"),
+                ConvPw2B = ReadBias(r, p + n.ConvPw2 + ".bias"),
+                NormFf2W = r.ReadFloat32(p + n.NormFf2 + ".weight"),
+                NormFf2B = r.ReadFloat32(p + n.NormFf2 + ".bias"),
+                Ff2W1 = AsrWeight.Load(r, p + n.Ff2 + ".linear1.weight"),
+                Ff2W2 = AsrWeight.Load(r, p + n.Ff2 + ".linear2.weight"),
+                Ff2B1 = ReadBias(r, p + n.Ff2 + ".linear1.bias"),
+                Ff2B2 = ReadBias(r, p + n.Ff2 + ".linear2.bias"),
+                NormOutW = r.ReadFloat32(p + n.NormOut + ".weight"),
+                NormOutB = r.ReadFloat32(p + n.NormOut + ".bias"),
+            };
         }
+
+        private static float[]? ReadBias(GgufTensorReader r, string name) =>
+            r.TryGetInfo(name, out _) ? r.ReadFloat32(name) : null;
     }
 
     internal sealed record PromptWeights(AsrWeight W0, float[] B0, AsrWeight W2, float[] B2)
@@ -962,26 +1120,63 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
             AsrWeight.Load(r, "prompt_kernel.2.weight"), r.ReadFloat32("prompt_kernel.2.bias"));
     }
 
-    internal sealed record DecoderWeights(
-        float[] Embed,
-        AsrWeight Lstm0Wih, AsrWeight Lstm0Whh, float[] Lstm0Bih, float[] Lstm0Bhh,
-        AsrWeight Lstm1Wih, AsrWeight Lstm1Whh, float[] Lstm1Bih, float[] Lstm1Bhh,
-        AsrWeight JointEncW, float[] JointEncB, AsrWeight JointPredW, float[] JointPredB,
-        AsrWeight JointOutW, float[] JointOutB)
+    internal sealed class DecoderWeights
     {
-        public static DecoderWeights Load(GgufTensorReader r, ConformerAsrConfig cfg) => new(
-            r.ReadFloat32("decoder.prediction.embed.weight"),
-            AsrWeight.Load(r, "decoder.prediction.dec_rnn.lstm.ih_l0.weight"),
-            AsrWeight.Load(r, "decoder.prediction.dec_rnn.lstm.hh_l0.weight"),
-            r.ReadFloat32("decoder.prediction.dec_rnn.lstm.ih_l0.bias"),
-            r.ReadFloat32("decoder.prediction.dec_rnn.lstm.hh_l0.bias"),
-            AsrWeight.Load(r, "decoder.prediction.dec_rnn.lstm.ih_l1.weight"),
-            AsrWeight.Load(r, "decoder.prediction.dec_rnn.lstm.hh_l1.weight"),
-            r.ReadFloat32("decoder.prediction.dec_rnn.lstm.ih_l1.bias"),
-            r.ReadFloat32("decoder.prediction.dec_rnn.lstm.hh_l1.bias"),
-            AsrWeight.Load(r, "joint.enc.weight"), r.ReadFloat32("joint.enc.bias"),
-            AsrWeight.Load(r, "joint.pred.weight"), r.ReadFloat32("joint.pred.bias"),
-            AsrWeight.Load(r, "joint.joint_net.2.weight"), r.ReadFloat32("joint.joint_net.2.bias"));
+        public required float[] Embed { get; init; }
+        public required AsrWeight[] Wih { get; init; }
+        public required AsrWeight[] Whh { get; init; }
+        public required float[][] Bih { get; init; }
+        public required float[][] Bhh { get; init; }
+        public required AsrWeight JointEncW { get; init; }
+        public required float[] JointEncB { get; init; }
+        public required AsrWeight JointPredW { get; init; }
+        public required float[] JointPredB { get; init; }
+        public required AsrWeight JointOutW { get; init; }
+        public required float[] JointOutB { get; init; }
+        public AsrWeight? CtcW { get; init; }
+        public float[]? CtcB { get; init; }
+
+        public static DecoderWeights Load(GgufTensorReader r, ConformerAsrConfig cfg)
+        {
+            AsrTensorNames n = cfg.Names;
+            int layers = Math.Max(1, cfg.PredLayers);
+            var wih = new AsrWeight[layers];
+            var whh = new AsrWeight[layers];
+            var bih = new float[layers][];
+            var bhh = new float[layers][];
+            for (int l = 0; l < layers; l++)
+            {
+                wih[l] = AsrWeight.Load(r, n.LstmWih(l));
+                whh[l] = AsrWeight.Load(r, n.LstmWhh(l));
+                if (n.SingleLstmBias)
+                {
+                    bih[l] = r.ReadFloat32(n.LstmSingleBias(l));
+                    bhh[l] = new float[4 * cfg.PredHidden];
+                }
+                else
+                {
+                    bih[l] = r.ReadFloat32(n.LstmBih(l));
+                    bhh[l] = r.ReadFloat32(n.LstmBhh(l));
+                }
+            }
+
+            return new DecoderWeights
+            {
+                Embed = r.ReadFloat32(n.Embed),
+                Wih = wih,
+                Whh = whh,
+                Bih = bih,
+                Bhh = bhh,
+                JointEncW = AsrWeight.Load(r, n.JointEncWeight),
+                JointEncB = r.ReadFloat32(n.JointEncBias),
+                JointPredW = AsrWeight.Load(r, n.JointPredWeight),
+                JointPredB = r.ReadFloat32(n.JointPredBias),
+                JointOutW = AsrWeight.Load(r, n.JointOutWeight),
+                JointOutB = r.ReadFloat32(n.JointOutBias),
+                CtcW = cfg.HasCtc ? AsrWeight.Load(r, "ctc.weight") : null,
+                CtcB = cfg.HasCtc ? r.ReadFloat32("ctc.bias") : null,
+            };
+        }
     }
 }
 

@@ -226,6 +226,7 @@ _* LFM3-1.7B was added in 1.1.1.0 as a single-run text smoke check. The tri-hybr
 | LFM3-Audio-2B | `Lfm3TtsRuntime` | 24 kHz WAV | LiquidCodec; the audio encoder and codec live in the LFM3-Audio `mmproj`. |
 | Nemotron-3.5-ASR-Streaming-0.6B | `ConformerAsrRuntime` | Text | Cache-aware FastConformer-RNNT `asr` GGUF; 39 languages via the prompt MLP; batch, long-form, streaming sessions, and word spans. |
 | Parakeet-TDT-0.6B-v3 | `ConformerAsrRuntime` | Text | Offline FastConformer with a token-and-duration transducer; 25 European languages; full attention, batch + long-form. |
+| Parakeet-TDT-CTC-110M / 1.1B | `ConformerAsrRuntime` | Text | TDT + auxiliary CTC heads; reads both the transcribe.cpp and CrispASR GGUF conventions; `DecodeMode` picks TDT or CTC. |
 
 The Speech panel in Studio prints the resolved runtime, sample rate and projector before synthesizing, so a model/projector mismatch is visible before generating.
 

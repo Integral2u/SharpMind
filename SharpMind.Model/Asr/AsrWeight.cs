@@ -46,12 +46,23 @@ internal sealed class AsrWeight
     {
         ArgumentNullException.ThrowIfNull(reader);
         byte[] raw = reader.ReadRaw(name, out TensorInfo info);
-        if (info.Shape.Length != 2)
+        int inDim, outDim;
+        if (info.Shape.Length == 2)
+        {
+            inDim = info.Shape[0];
+            outDim = info.Shape[1];
+        }
+        else if (info.Shape.Length == 3 && info.Shape[0] == 1)
+        {
+            // CTC heads are sometimes saved as [1, in, out].
+            inDim = info.Shape[1];
+            outDim = info.Shape[2];
+        }
+        else
+        {
             throw new InvalidDataException(
                 $"Weight '{name}' must be 2-D, got [{string.Join(",", info.Shape)}].");
-
-        int inDim = info.Shape[0];
-        int outDim = info.Shape[1];
+        }
         if (SupportsQ8 && info.Dtype == QuantDType.Q8_0)
         {
             // The wide integer layout keeps every chunk from re-dequantising

@@ -286,17 +286,19 @@ static int RunConformerAsr(string modelPath, string[] args)
 {
     if (args.Length < 3)
     {
-        Console.Error.WriteLine("usage: conformer-asr <model.gguf> <wav>[,<seconds>] [...] [lang=xx] [maxtokens=N]");
+        Console.Error.WriteLine("usage: conformer-asr <model.gguf> <wav>[,<seconds>] [...] [lang=xx] [maxtokens=N] [ctc]");
         return 2;
     }
 
     string language = "en-US";
     int maxTokens = 256;
+    bool useCtc = false;
     var specs = new List<(string Path, double Seconds)>();
     for (int i = 2; i < args.Length; i++)
     {
         string a = args[i];
         if (a.StartsWith("lang=", StringComparison.OrdinalIgnoreCase)) { language = a[5..]; continue; }
+        if (a.Equals("ctc", StringComparison.OrdinalIgnoreCase)) { useCtc = true; continue; }
         if (a.StartsWith("maxtokens=", StringComparison.OrdinalIgnoreCase) && int.TryParse(a[11..], out int mt))
         {
             maxTokens = mt;
@@ -316,6 +318,7 @@ static int RunConformerAsr(string modelPath, string[] args)
 
     var load = System.Diagnostics.Stopwatch.StartNew();
     using var runtime = new SharpMind.Model.Asr.ConformerAsrRuntime(modelPath);
+    if (useCtc) runtime.DecodeMode = SharpMind.Model.Asr.AsrDecodeMode.Ctc;
     Console.WriteLine($"CONFORMER load {load.Elapsed.TotalSeconds:F1}s  d_model={runtime.Config.DModel} " +
         $"layers={runtime.Config.NumLayers} vocab={runtime.Config.VocabSize} lang={language}  " +
         $"heap={GC.GetTotalMemory(false) / 1048576.0:F0}MB ws={Environment.WorkingSet / 1048576.0:F0}MB " +
