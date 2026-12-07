@@ -215,7 +215,7 @@ _* LFM3-1.7B was added in 1.1.1.0 as a single-run text smoke check. The tri-hybr
 |---|---|---|
 | Text chat | Yes | LFM3 text backbone loads and a templated smoke run is coherent. |
 | Image input / VL | Yes (LFM3-VL) | The vision `mmproj` supplies the encoder and the 2x2 merge projector. |
-| Audio input / ASR | Yes (LFM3-Audio, Nemotron ASR) | LFM3-Audio uses its `mmproj` encoder; Nemotron `asr` GGUFs run through `NemotronAsrRuntime` (cache-aware FastConformer + RNNT) with no projector. |
+| Audio input / ASR | Yes (LFM3-Audio, Nemotron ASR) | LFM3-Audio uses its `mmproj` encoder; Nemotron `asr` GGUFs run through `NemotronAsrRuntime` (cache-aware FastConformer + RNNT) with no projector, in batch or streaming mode. |
 | Speech output / TTS | Yes | ZONOS3-Mini at 44.1 kHz through the ZAC codec, and LFM3-Audio at 24 kHz through LiquidCodec, both from the model's `mmproj`. |
 
 ### Speech models
@@ -224,7 +224,7 @@ _* LFM3-1.7B was added in 1.1.1.0 as a single-run text smoke check. The tri-hybr
 |---|---|---|---|
 | ZONOS3-Mini | `Zonos3TtsRuntime` | 44.1 kHz WAV | ZAC codec; official F32 `mmproj` preferred; 27 built-in voices. |
 | LFM3-Audio-2B | `Lfm3TtsRuntime` | 24 kHz WAV | LiquidCodec; the audio encoder and codec live in the LFM3-Audio `mmproj`. |
-| Nemotron-3.5-ASR-Streaming-0.6B | `NemotronAsrRuntime` | Text | Cache-aware FastConformer-RNNT `asr` GGUF; 39 languages via the prompt MLP; long audio is windowed and merged. |
+| Nemotron-3.5-ASR-Streaming-0.6B | `NemotronAsrRuntime` | Text | Cache-aware FastConformer-RNNT `asr` GGUF; 39 languages via the prompt MLP; batch, long-form, and `StartStreaming` sessions. |
 
 The Speech panel in Studio prints the resolved runtime, sample rate and projector before synthesizing, so a model/projector mismatch is visible before generating.
 

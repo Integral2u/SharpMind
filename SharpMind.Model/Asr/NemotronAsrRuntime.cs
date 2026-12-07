@@ -92,6 +92,20 @@ public sealed class NemotronAsrRuntime : IAsrRuntime
     /// </summary>
     public static bool QuantizedWeightsSupported => NemotronWeight.SupportsQ8;
 
+    /// <summary>
+    /// Starts a cache-aware streaming session. <paramref name="groupChunks"/>
+    /// sets how many 320 ms chunks are encoded per step (1-4): 1 gives the
+    /// lowest latency, larger values amortise the per-step weight reads.
+    /// </summary>
+    public NemotronStreamingSession StartStreaming(string language = "English", int groupChunks = 1)
+        => new(this, language, groupChunks);
+
+    internal PreEncodeWeights PreEncodeWeightsCore => _pre;
+    internal BlockWeights[] BlockWeightsCore => _blocks;
+    internal DecoderWeights DecoderWeightsCore => _decoder;
+    internal float[] PosTableCore => _posTable;
+    internal float[] MelFilterbank => _melFilterbank;
+
     /// <summary>Window used for audio longer than the positional table (<c>240 s</c>).</summary>
     public const int LongFormWindowSeconds = 240;
 
@@ -182,7 +196,25 @@ public sealed class NemotronAsrRuntime : IAsrRuntime
     // Pre-encode + conformer encoder
     // ------------------------------------------------------------------
 
-    private float[] Encode(float[] mel, int melFrames, CancellationToken cancellationToken)
+    internal float[] Encode(float[] mel, int melFrames, CancellationToken cancellationToken)
+    {
+        float[] encoded = PreEncode(mel, melFrames);
+        int h = encoded.Length / _cfg.DModel;
+
+        for (int i = 0; i < _blocks.Length; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            encoded = ConformerBlock(encoded, h, _blocks[i]);
+        }
+
+        return encoded;
+    }
+
+    /// <summary>
+    /// Causal 8x conv pre-encode + input projection. <paramref name="mel"/> is
+    /// time-major [frames, mels]; the result is [frames / 8 + 1, d_model].
+    /// </summary>
+    internal float[] PreEncode(float[] mel, int melFrames)
     {
         int f = _cfg.NumMels, h = melFrames;
         // [f, h] -> NHWC-ish [F,H,1]
@@ -208,13 +240,6 @@ public sealed class NemotronAsrRuntime : IAsrRuntime
 
         var encoded = new float[h * _cfg.DModel];
         Linear(_pre.OutW, flat, h, _pre.OutB, encoded);
-
-        for (int i = 0; i < _blocks.Length; i++)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            encoded = ConformerBlock(encoded, h, _blocks[i]);
-        }
-
         return encoded;
     }
 
@@ -377,7 +402,7 @@ public sealed class NemotronAsrRuntime : IAsrRuntime
         return pw2;
     }
 
-    private float[] ApplyPrompt(float[] enc, int t, int promptId)
+    internal float[] ApplyPrompt(float[] enc, int t, int promptId)
     {
         int d = _cfg.DModel, p = _cfg.NumPrompts;
         if (promptId < 0 || promptId >= p)
@@ -401,6 +426,8 @@ public sealed class NemotronAsrRuntime : IAsrRuntime
     // ------------------------------------------------------------------
     // RNNT decoder
     // ------------------------------------------------------------------
+
+    internal int[] DecodeForDiagnostics(float[] enc, int frames, int maxTokens) => Decode(enc, frames, maxTokens, default);
 
     private int[] Decode(float[] enc, int frameCount, int maxNewTokens, CancellationToken cancellationToken)
     {
@@ -458,7 +485,7 @@ public sealed class NemotronAsrRuntime : IAsrRuntime
         return text.ToString().Trim();
     }
 
-    private sealed class PredictorState
+    internal sealed class PredictorState
     {
         private readonly NemotronAsrConfig _cfg;
         private readonly DecoderWeights _w;
@@ -516,13 +543,13 @@ public sealed class NemotronAsrRuntime : IAsrRuntime
     // Small float helpers
     // ------------------------------------------------------------------
 
-    private static void Linear(NemotronWeight w, float[] x, int rows, float[]? bias, float[] y)
+    internal static void Linear(NemotronWeight w, float[] x, int rows, float[]? bias, float[] y)
         => w.Multiply(x, 0, rows, bias, y);
 
-    private static void LinearAt(NemotronWeight w, float[] x, int xOffset, float[]? bias, float[] y)
+    internal static void LinearAt(NemotronWeight w, float[] x, int xOffset, float[]? bias, float[] y)
         => w.Multiply(x, xOffset, 1, bias, y);
 
-    private static void LayerNorm(float[] x, int rows, int d, float[] w, float[] b, float[] y)
+    internal static void LayerNorm(float[] x, int rows, int d, float[] w, float[] b, float[] y)
     {
         int width = Vector<float>.Count;
         for (int r = 0; r < rows; r++)
@@ -646,8 +673,8 @@ public sealed class NemotronAsrRuntime : IAsrRuntime
         return (output, outF, outH);
     }
 
-    private static float Silu(float x) => x / (1f + MathF.Exp(-x));
-    private static float Sigmoid(float x) => 1f / (1f + MathF.Exp(-x));
+    internal static float Silu(float x) => x / (1f + MathF.Exp(-x));
+    internal static float Sigmoid(float x) => 1f / (1f + MathF.Exp(-x));
 
     private static void Check(float[] data, long expected, string name)
     {
@@ -666,7 +693,7 @@ public sealed class NemotronAsrRuntime : IAsrRuntime
     // Weights
     // ------------------------------------------------------------------
 
-    private sealed record PreEncodeWeights(
+    internal sealed record PreEncodeWeights(
         float[] Conv0W, float[] Conv0B, float[] Conv2W, float[] Conv2B,
         float[] Conv3W, float[] Conv3B, float[] Conv5W, float[] Conv5B,
         float[] Conv6W, float[] Conv6B, NemotronWeight OutW, float[] OutB)
@@ -680,7 +707,7 @@ public sealed class NemotronAsrRuntime : IAsrRuntime
             NemotronWeight.Load(r, "encoder.pre_encode.out.weight"), r.ReadFloat32("encoder.pre_encode.out.bias"));
     }
 
-    private sealed record BlockWeights(
+    internal sealed record BlockWeights(
         float[] NormFf1W, float[] NormFf1B, NemotronWeight Ff1W1, NemotronWeight Ff1W2,
         float[] NormAttnW, float[] NormAttnB, NemotronWeight QW, NemotronWeight KW, NemotronWeight VW,
         NemotronWeight OutW, NemotronWeight PosW, float[] PosBiasU, float[] PosBiasV,
@@ -715,14 +742,14 @@ public sealed class NemotronAsrRuntime : IAsrRuntime
         }
     }
 
-    private sealed record PromptWeights(NemotronWeight W0, float[] B0, NemotronWeight W2, float[] B2)
+    internal sealed record PromptWeights(NemotronWeight W0, float[] B0, NemotronWeight W2, float[] B2)
     {
         public static PromptWeights Load(GgufTensorReader r) => new(
             NemotronWeight.Load(r, "prompt_kernel.0.weight"), r.ReadFloat32("prompt_kernel.0.bias"),
             NemotronWeight.Load(r, "prompt_kernel.2.weight"), r.ReadFloat32("prompt_kernel.2.bias"));
     }
 
-    private sealed record DecoderWeights(
+    internal sealed record DecoderWeights(
         float[] Embed,
         NemotronWeight Lstm0Wih, NemotronWeight Lstm0Whh, float[] Lstm0Bih, float[] Lstm0Bhh,
         NemotronWeight Lstm1Wih, NemotronWeight Lstm1Whh, float[] Lstm1Bih, float[] Lstm1Bhh,

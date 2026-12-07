@@ -196,6 +196,12 @@ if (mode == "asr-runtime")
 if (mode == "nemotron-asr")
     return RunNemotronAsr(path, args);
 
+if (mode == "nemotron-stream")
+    return RunNemotronStream(path, args);
+
+if (mode == "nemotron-enc")
+    return RunNemotronEnc(path, args);
+
 if (mode == "tts-runtime")
     return await RunTtsRuntimeAsync(path, args);
 
@@ -325,6 +331,128 @@ static int RunNemotronAsr(string modelPath, string[] args)
             $"NEMOTRON {Path.GetFileName(wavPath)} ({pcm.Length / (double)runtime.SampleRate:F2}s audio, " +
             $"{sw.Elapsed.TotalSeconds:F1}s compute): {text}");
     }
+    return 0;
+}
+
+// `nemotron-stream <model.gguf> <wav> [lang] [group=1] [feedSeconds=0.1]`
+// drives the cache-aware streaming session in real-time-sized feeds and prints
+// every transcript update with the wall-clock time that produced it.
+static int RunNemotronStream(string modelPath, string[] args)
+{
+    if (args.Length < 3)
+    {
+        Console.Error.WriteLine("usage: nemotron-stream <model.gguf> <wav> [lang] [group=1] [feedSeconds=0.1]");
+        return 2;
+    }
+
+    string wavPath = Path.GetFullPath(args[2]);
+    string language = args.Length > 3 ? args[3] : "en-US";
+    int group = args.Length > 4 && int.TryParse(args[4], out int g) ? g : 1;
+    double feedSeconds = args.Length > 5 && double.TryParse(args[5], out double fs) ? fs : 0.1;
+
+    var load = System.Diagnostics.Stopwatch.StartNew();
+    using var runtime = new SharpMind.Model.Asr.NemotronAsrRuntime(modelPath);
+    float[] pcm = SharpMind.Model.Audio.WavFile.ReadMono(wavPath, runtime.SampleRate);
+    using var session = runtime.StartStreaming(language, group);
+    Console.WriteLine($"NEMOTRON-STREAM load {load.Elapsed.TotalSeconds:F1}s  {pcm.Length / (double)runtime.SampleRate:F2}s audio  " +
+        $"group={group} ({session.FramesPerStep} frames/step)  q8={(SharpMind.Model.Asr.NemotronAsrRuntime.QuantizedWeightsSupported ? "on" : "off")}");
+
+    int stepSamples = Math.Max(1, (int)(feedSeconds * runtime.SampleRate));
+    var watch = System.Diagnostics.Stopwatch.StartNew();
+    string last = "";
+    double firstAt = -1;
+    for (int offset = 0; offset < pcm.Length; offset += stepSamples)
+    {
+        int count = Math.Min(stepSamples, pcm.Length - offset);
+        string text = session.Accept(pcm.AsSpan(offset, count));
+        if (text != last)
+        {
+            if (firstAt < 0 && text.Length > 0) firstAt = watch.Elapsed.TotalSeconds;
+            Console.WriteLine($"  audio {(offset + count) / (double)runtime.SampleRate,6:F2}s  t={watch.Elapsed.TotalSeconds,6:F2}s  {text}");
+            last = text;
+        }
+    }
+
+    string final = session.Complete();
+    watch.Stop();
+    Console.WriteLine($"NEMOTRON-STREAM ({watch.Elapsed.TotalSeconds:F1}s compute, first text {firstAt:F1}s, " +
+        $"{session.EncodedFrames} frames): {final}");
+    return 0;
+}
+
+// `nemotron-enc <model.gguf> <wav>` diffs the batch encoder against the
+// streaming encoder frame by frame, to localise chunk-boundary regressions.
+static int RunNemotronEnc(string modelPath, string[] args)
+{
+    if (args.Length < 3)
+    {
+        Console.Error.WriteLine("usage: nemotron-enc <model.gguf> <wav>");
+        return 2;
+    }
+
+    using var runtime = new SharpMind.Model.Asr.NemotronAsrRuntime(modelPath);
+    float[] pcm = SharpMind.Model.Audio.WavFile.ReadMono(Path.GetFullPath(args[2]), runtime.SampleRate);
+    int d = runtime.Config.DModel;
+
+    float[] mel = SharpMind.Model.Asr.NemotronMel.Compute(pcm, runtime.Config.MelOptions, runtime.MelFilterbank);
+    int melFrames = mel.Length / runtime.Config.NumMels;
+    float[] batch = runtime.Encode(mel, melFrames, default);
+    int batchFrames = batch.Length / d;
+    Console.WriteLine($"batch frames={batchFrames} mel={melFrames}");
+
+    using var session = runtime.StartStreaming("en-US", 1);
+    session.CaptureEncoding = true;
+    var chunks = new List<float[]>();
+    int seen = 0;
+    int step = runtime.SampleRate / 10;
+    for (int offset = 0; offset < pcm.Length; offset += step)
+    {
+        session.Accept(pcm.AsSpan(offset, Math.Min(step, pcm.Length - offset)));
+        if (session.EncodedFrames > seen && session.LastEncoding is not null)
+        {
+            chunks.Add((float[])session.LastEncoding);
+            seen = session.EncodedFrames;
+        }
+    }
+    session.Complete();
+    if (session.EncodedFrames > seen && session.LastEncoding is not null)
+        chunks.Add((float[])session.LastEncoding);
+
+    int total = chunks.Sum(c => c.Length / d);
+    Console.WriteLine($"stream frames={total} in {chunks.Count} chunks: {string.Join("+", chunks.Select(c => c.Length / d))}");
+
+    var stream = new float[total * d];
+    int position = 0;
+    foreach (float[] chunk in chunks)
+    {
+        chunk.CopyTo(stream, position);
+        position += chunk.Length;
+    }
+
+    float[] prompted = runtime.ApplyPrompt(stream, total, runtime.Config.ResolvePrompt("en-US"));
+    int[] tokens = runtime.DecodeForDiagnostics(prompted, total, 256);
+    Console.WriteLine("batch decoder on streaming frames: " +
+        SharpMind.Model.Asr.NemotronAsrRuntime.Detokenize(tokens, runtime.Config.Vocab));
+
+    int common = Math.Min(batchFrames, total);
+    double overall = 0;
+    int firstBad = -1;
+    for (int t = 0; t < common; t++)
+    {
+        double sum = 0, max = 0;
+        for (int i = 0; i < d; i++)
+        {
+            double diff = Math.Abs(batch[t * d + i] - stream[t * d + i]);
+            sum += diff;
+            if (diff > max) max = diff;
+        }
+        overall += sum;
+        double mean = sum / d;
+        if (firstBad < 0 && mean > 0.02) firstBad = t;
+        if (t < 36 || t % 20 == 0)
+            Console.WriteLine($"frame {t,4}: mean {mean:F5} max {max:F4}");
+    }
+    Console.WriteLine($"overall mean {overall / (common * (double)d):F5}; first mean>0.02 at frame {firstBad}");
     return 0;
 }
 

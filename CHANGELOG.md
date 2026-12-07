@@ -28,6 +28,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   to end with "Hello World." and "Hello from the new text to speech runtime." on
   the 0.6B Q8_0 checkpoint (5 s of audio in ~4.6 s).
 
+- **Nemotron cache-aware streaming** - `NemotronAsrRuntime.StartStreaming`
+  returns a `NemotronStreamingSession` that encodes 320 ms chunks against
+  per-layer 56-frame K/V and 8-frame conv caches, carries the RNNT predictor
+  state, and returns the growing transcript after every feed. The frontend
+  re-windows a trimmed PCM buffer with the checkpoint's 9-frame pre-encode
+  history (dropping the 2 regenerated frames), trims the first chunk's edge
+  frame so the chunk grid matches the offline path, and replays the tail with
+  the model's trained right-context silence at `Complete`. Verified against the
+  batch path: the 2.7 s and 5 s clips transcribe identically (the 2.2 s clip
+  loses only the final period), with incremental text from about one second of
+  audio. `groupChunks` (1-4) trades latency for throughput, and
+  `GgufSmokeProbe nemotron-stream` prints each update with its wall-clock time.
+
 - **Common ASR runtime surface** - `IAsrRuntime` gives hosts one transcript
   contract for native speech-to-text, and `Lfm3AudioRuntime` implements it at
   16 kHz. It mirrors the existing `ITtsRuntime` surface so a host can hold
