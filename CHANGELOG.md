@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Host-supplied tool secrets** - `[ToolSecret("vault.key")]` on a tool's
+  `string`/`string?` parameter hides it from the model schema and resolves it at
+  call time through `IAgentBuilder.ToolSecretResolver`. No resolver means the
+  declared default or `null`; the value never appears in the tool definition,
+  prompt, arguments or logs. A model-supplied value for the parameter is
+  ignored, a non-nullable secret without a default gets a registration warning,
+  and a non-string or keyless annotation rejects the tool.
+
 - **Unified speech facade** - `SharpMind.Model.Speech` adds `SpeechModel`
   with `Inspect`/`Open`, capability discovery (kind, sample rate, languages,
   streaming, word timestamps, language detection, bias context, voices),

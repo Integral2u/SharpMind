@@ -40,6 +40,13 @@ namespace SharpMind.Inference.Agent
         public IAgentBuilder WithTools(params object[] toolClasses);
 
         /// <summary>
+        /// Resolves a <see cref="SharpMind.Core.ToolSecretAttribute.KeyName"/> to
+        /// its value at tool-call time. When null, secret parameters receive null
+        /// (or their declared default). Values are never part of the tool schema.
+        /// </summary>
+        public Func<string, string?>? ToolSecretResolver { get; set; }
+
+        /// <summary>
         /// Registers a delegate-based tool with an explicit JSON-schema definition.
         /// Unlike <see cref="WithTools"/>, which reflects over <c>[ToolDesc]</c>
         /// attributes, this overload is designed for external callers (e.g. the

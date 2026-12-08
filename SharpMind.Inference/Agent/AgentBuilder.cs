@@ -84,6 +84,13 @@ namespace SharpMind.Inference.Agent
         private readonly Dictionary<string, (string Name, string Description, JsonObject Schema, Func<JsonObject, Task<string>> Execute)> _delegateTools = [];
         public JsonArray ToolDefinitions { get; } = [];
 
+        /// <summary>
+        /// Resolves a <see cref="ToolSecretAttribute.KeyName"/> to its value at
+        /// call time. Null by default; secret parameters then fall back to their
+        /// declared default, or null.
+        /// </summary>
+        public Func<string, string?>? ToolSecretResolver { get; set; }
+
         public readonly List<string> Behaviors = [];
         public readonly List<string> Skills = [];
         public readonly List<string> Rules = [];
@@ -248,9 +255,32 @@ namespace SharpMind.Inference.Agent
                         continue;
                     }
 
-                    // All parameters must carry [ToolDesc]
+                    // Secret parameters are host-supplied, so they must be strings
+                    // and carry a usable key. A bad annotation is refused rather
+                    // than silently exposed to the model.
+                    string? secretProblem = ValidateToolSecrets(tool);
+                    if (secretProblem is not null)
+                    {
+                        RegistrationWarnings.Add(secretProblem);
+                        continue;
+                    }
+
+                    var nullability = new NullabilityInfoContext();
+                    foreach (var secretParam in tool.GetParameters().Where(IsSecretParameter))
+                    {
+                        if (!secretParam.HasDefaultValue
+                            && nullability.Create(secretParam).WriteState != NullabilityState.Nullable)
+                        {
+                            RegistrationWarnings.Add(
+                                $"Tool '{tool.Name}' secret parameter '{secretParam.Name}' is non-nullable; " +
+                                "prefer 'string?' so an unresolved secret can be null.");
+                        }
+                    }
+
+                    // All model-facing parameters must carry [ToolDesc]
                     var missingAnnotations = tool.GetParameters()
-                        .Where(p => !IsRuntimeParameter(p) && p.GetCustomAttribute<ToolDescAttribute>() is null)
+                        .Where(p => !IsRuntimeParameter(p) && !IsSecretParameter(p)
+                                    && p.GetCustomAttribute<ToolDescAttribute>() is null)
                         .Select(p => p.Name)
                         .ToList();
 
@@ -345,6 +375,9 @@ namespace SharpMind.Inference.Agent
                 // Supplied by the runtime, not the model: never part of the schema.
                 if (IsRuntimeParameter(p)) continue;
 
+                // Host-supplied secret: hidden from the model and resolved at call time.
+                if (IsSecretParameter(p)) continue;
+
                 props[p.Name!] = BuildParamSchema(p);
 
                 bool isOptional = p.HasDefaultValue
@@ -372,6 +405,32 @@ namespace SharpMind.Inference.Agent
         /// </summary>
         internal static bool IsRuntimeParameter(ParameterInfo p) =>
             p.ParameterType == typeof(CancellationToken);
+
+        /// <summary>True when the parameter is supplied by the host, not the model.</summary>
+        internal static bool IsSecretParameter(ParameterInfo p) =>
+            p.GetCustomAttribute<ToolSecretAttribute>() is not null;
+
+        /// <summary>
+        /// Rejects a tool whose secret annotations cannot be honoured. Only
+        /// <see cref="string"/> parameters are supported, and the key must be set;
+        /// refusing the tool avoids accidentally exposing the value to the model.
+        /// </summary>
+        private static string? ValidateToolSecrets(MethodInfo tool)
+        {
+            foreach (var p in tool.GetParameters())
+            {
+                var secret = p.GetCustomAttribute<ToolSecretAttribute>();
+                if (secret is null) continue;
+
+                if (p.ParameterType != typeof(string))
+                    return $"Tool '{tool.Name}' marks parameter '{p.Name}' with [ToolSecret], " +
+                           "but only string and string? parameters are supported.";
+                if (string.IsNullOrWhiteSpace(secret.KeyName))
+                    return $"Tool '{tool.Name}' marks parameter '{p.Name}' with [ToolSecret] " +
+                           "but does not name a key.";
+            }
+            return null;
+        }
 
         private static JsonObject BuildParamSchema(ParameterInfo param)
         {
@@ -698,7 +757,7 @@ namespace SharpMind.Inference.Agent
                 }
 
                 var reflectionArgs = toolArguments;
-                var invokeArgs = BindArguments(entry.Method, reflectionArgs, out var ignored, cancellationToken);
+                var invokeArgs = BindArguments(entry.Method, reflectionArgs, out var ignored, cancellationToken, ToolSecretResolver);
 
                 var raw = entry.Method.Invoke(entry.Instance, invokeArgs)
                     ?? throw new InvalidOperationException("Tool returned null.");
@@ -775,12 +834,15 @@ namespace SharpMind.Inference.Agent
         /// A value that cannot be coerced fails with the expected type and the tool's parameters.
         /// </summary>
         internal static object?[] BindArguments(MethodInfo method, JsonObject args, out List<string> ignored,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default, Func<string, string?>? secretResolver = null)
         {
             var ctx = new NullabilityInfoContext();
             var @params = method.GetParameters();
             var result = new object?[@params.Length];
-            var declaredNames = @params.Where(p => !IsRuntimeParameter(p)).Select(p => p.Name!).ToList();
+            var declaredNames = @params
+                .Where(p => !IsRuntimeParameter(p) && !IsSecretParameter(p))
+                .Select(p => p.Name!)
+                .ToList();
             ignored = args.Select(kv => kv.Key).Where(k => !IsBoundKey(k, declaredNames)).ToList();
 
             for (int i = 0; i < @params.Length; i++)
@@ -791,6 +853,15 @@ namespace SharpMind.Inference.Agent
                     result[i] = cancellationToken;
                     continue;
                 }
+
+                if (IsSecretParameter(p))
+                {
+                    var secret = p.GetCustomAttribute<ToolSecretAttribute>()!;
+                    string? value = secretResolver?.Invoke(secret.KeyName);
+                    result[i] = value ?? (p.HasDefaultValue ? p.DefaultValue : null);
+                    continue;
+                }
+
                 var node = FindArgument(args, p.Name!);
 
                 if (node is null)
@@ -1004,7 +1075,9 @@ namespace SharpMind.Inference.Agent
         private static string DescribeParameters(MethodInfo method)
         {
             var ctx = new NullabilityInfoContext();
-            return string.Join(", ", method.GetParameters().Select(p =>
+            return string.Join(", ", method.GetParameters()
+                .Where(p => !IsSecretParameter(p))
+                .Select(p =>
             {
                 bool required = !p.HasDefaultValue && ctx.Create(p).WriteState != NullabilityState.Nullable;
                 return $"{p.Name} ({ExpectedType(p.ParameterType)}{(required ? ", required" : "")})";

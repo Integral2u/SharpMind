@@ -421,6 +421,18 @@ Beyond JigSaw's compile-time kernel dispatch, `SharpMind.CUI` has a separate, si
   }
   ```
 
+  Parameters that must not come from the model can be marked `[ToolSecret("vault.key")]`. The parameter is hidden from the tool schema and is resolved at call time by the host's `IAgentBuilder.ToolSecretResolver`; without one it receives its declared default, or `null`. Only `string`/`string?` parameters are supported, and a mis-annotated tool is rejected with a registration warning rather than exposing the value to the model:
+
+  ```csharp
+  [ToolDesc("Sends mail through the configured account.")]
+  public Task<string> SendEmail(
+      [ToolDesc("Recipient.")] string to,
+      [ToolDesc("Body.")] string body,
+      [ToolSecret("smtp.password")] string? password = null) { ... }
+
+  builder.ToolSecretResolver = key => vault.TryGet(key, out var value) ? value : null;
+  ```
+
 - **Context compactors** — classes implementing `IContextCompactor` register under their own `Name` and become selectable alongside the built-in summarizing/truncating compactors.
 - **Prompt pre/post-processors** — `IPromptPreProcessor` / `IPromptPostProcessor` implementations get to rewrite a prompt before it's sent or a completion after it comes back.
 - **Generators** — any type implementing `IGeneratorBuilder<TCache>` is discovered by matching the open generic interface via reflection and added to the generator-strategy list next to Standard/Speculative/Medusa — a third-party decoding strategy can appear in the same options menu as the built-in ones.
