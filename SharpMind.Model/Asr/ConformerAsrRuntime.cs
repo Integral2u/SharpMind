@@ -2,6 +2,7 @@ using System.Numerics;
 using System.Text;
 using SharpMind.Model.Audio;
 using SharpMind.Model.Format;
+using SharpMind.Model.Speech;
 
 namespace SharpMind.Model.Asr;
 
@@ -310,6 +311,38 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
     {
         using var stream = new MemoryStream(wav.ToArray(), writable: false);
         return Transcribe(WavFile.ReadMono(stream, _cfg.SampleRate), language, maxNewTokens, cancellationToken);
+    }
+
+    /// <summary>
+    /// Transcribes with the structured result. Word spans come from the same
+    /// decode as <see cref="TranscribeWithWords"/>; segments split at pauses of
+    /// 0.6 s or more.
+    /// </summary>
+    public TranscriptionResult Transcribe(ReadOnlySpan<float> samples, AsrOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        double seconds = samples.Length / (double)_cfg.SampleRate;
+
+        if (!options.WordTimestamps)
+            return TranscriptionResult.FromText(
+                Transcribe(samples, options.Language, options.MaxNewTokens), options.Language, seconds);
+
+        (string text, IReadOnlyList<AsrWord> words) = TranscribeWithWords(
+            samples, options.Language, options.MaxNewTokens);
+        return TranscriptionResult.FromWords(text, words, options.Language, seconds);
+    }
+
+    public TranscriptionResult TranscribeWav(string path, AsrOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        return Transcribe(WavFile.ReadMono(path, _cfg.SampleRate), options);
+    }
+
+    public TranscriptionResult TranscribeWav(ReadOnlySpan<byte> wav, AsrOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        using var stream = new MemoryStream(wav.ToArray(), writable: false);
+        return Transcribe(WavFile.ReadMono(stream, _cfg.SampleRate), options);
     }
 
     public void Dispose()

@@ -2,6 +2,7 @@ using System.Text;
 using SharpMind.Core.Tensors;
 using SharpMind.Model.Config;
 using SharpMind.Model.Format;
+using SharpMind.Model.Speech;
 using SharpMind.Tokenization;
 
 namespace SharpMind.Model.Audio;
@@ -171,6 +172,34 @@ public sealed class Lfm3AudioRuntime : IAsrRuntime
         }
 
         return MergeTranscripts(parts);
+    }
+
+    /// <summary>
+    /// Transcribes with the structured result. The audio-LLM decoder does not
+    /// expose frame alignments, so <see cref="TranscriptionResult.Words"/> is
+    /// empty and one segment spans the input.
+    /// </summary>
+    public TranscriptionResult Transcribe(ReadOnlySpan<float> samples, AsrOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        string text = Transcribe(samples, options.Language, options.MaxNewTokens);
+        return TranscriptionResult.FromText(
+            text, options.Language, samples.Length / (double)InputSampleRate);
+    }
+
+    public TranscriptionResult TranscribeWav(string path, AsrOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        float[] samples = WavFile.ReadMono(path, InputSampleRate);
+        return Transcribe(samples, options);
+    }
+
+    public TranscriptionResult TranscribeWav(ReadOnlySpan<byte> wav, AsrOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        using var stream = new MemoryStream(wav.ToArray(), writable: false);
+        float[] samples = WavFile.ReadMono(stream, InputSampleRate);
+        return Transcribe(samples, options);
     }
 
     /// <summary>

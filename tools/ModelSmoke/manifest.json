@@ -1,0 +1,94 @@
+{
+  "cases": [
+    {
+      "name": "nemotron-batch",
+      "kind": "asr",
+      "model": "nemotron-3.5-asr-streaming-0.6b.q8_0.gguf",
+      "audio": "speech-064555.wav",
+      "language": "en-US",
+      "words": true,
+      "expect": ["hello"]
+    },
+    {
+      "name": "nemotron-stream",
+      "kind": "asr-stream",
+      "model": "nemotron-3.5-asr-streaming-0.6b.q8_0.gguf",
+      "audio": "speech-064555.wav",
+      "language": "en-US",
+      "expect": ["hello"]
+    },
+    {
+      "name": "nemotron-jfk",
+      "kind": "asr",
+      "model": "nemotron-3.5-asr-streaming-0.6b.q8_0.gguf",
+      "audio": "LFM3-Audio-2B/jfk-6s.wav",
+      "language": "en-US",
+      "expect": ["ask", "americans"]
+    },
+    {
+      "name": "parakeet-v3-batch",
+      "kind": "asr",
+      "model": "parakeet-tdt-0.6b-v3.q8_0.gguf",
+      "audio": "speech-064555.wav",
+      "words": true,
+      "expect": ["hello"]
+    },
+    {
+      "name": "parakeet-110m-batch",
+      "kind": "asr",
+      "model": "parakeet-tdt_ctc-110m.q8_0.gguf",
+      "audio": "speech-064555.wav",
+      "expect": ["hello"]
+    },
+    {
+      "name": "parakeet-110m-ctc",
+      "kind": "asr",
+      "model": "parakeet-tdt_ctc-110m.q8_0.gguf",
+      "audio": "speech-064555.wav",
+      "decode": "ctc",
+      "expect": ["hello"]
+    },
+    {
+      "name": "parakeet-1.1b-batch",
+      "kind": "asr",
+      "model": "parakeet-tdt_ctc-1.1b.q8_0.gguf",
+      "audio": "speech-064555.wav",
+      "expect": ["hello"]
+    },
+    {
+      "name": "lfm3-audio-batch",
+      "kind": "asr-llm",
+      "model": "LFM3-Audio-2B-Q8_0.gguf",
+      "projector": "LFM3-Audio-2B/mmproj-LFM3-Audio-2B-Q8_0.gguf",
+      "audio": "speech-064555.wav",
+      "expect": ["hello"]
+    },
+    {
+      "name": "zonos3-tts",
+      "kind": "tts",
+      "model": "ZONOS3-Mini-Q8_0.gguf",
+      "projector": "mmproj-ZONOS3-Mini-F16.gguf",
+      "text": "Hello from the new text to speech runtime.",
+      "maxFrames": 512,
+      "minAudioSeconds": 1.5
+    },
+    {
+      "name": "zonos3-roundtrip",
+      "kind": "tts-roundtrip",
+      "model": "ZONOS3-Mini-Q8_0.gguf",
+      "projector": "mmproj-ZONOS3-Mini-F16.gguf",
+      "text": "Hello from the new text to speech runtime.",
+      "maxFrames": 512,
+      "asrModel": "parakeet-tdt-0.6b-v3.q8_0.gguf",
+      "expect": ["text", "speech", "runtime"]
+    },
+    {
+      "name": "qwen3-text",
+      "kind": "text",
+      "model": "Qwen3-0.6B-Q8_0.gguf",
+      "text": "The capital of France is",
+      "maxTokens": 12,
+      "expect": ["paris"]
+    }
+  ]
+}
