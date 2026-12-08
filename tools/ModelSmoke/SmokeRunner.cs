@@ -11,6 +11,7 @@ using SharpMind.Model.Asr;
 using SharpMind.Model.Audio;
 using SharpMind.Model.Config;
 using SharpMind.Model.Format;
+using SharpMind.Model.Speech;
 using SharpMind.Tokenization;
 
 namespace ModelSmoke;
@@ -100,6 +101,12 @@ internal sealed class SmokeRunner
                 break;
             case SmokeKind.Text:
                 (text, passed, detail) = await RunTextAsync(test);
+                break;
+            case SmokeKind.Vad:
+                (text, audioSamples, audioRate, detail, passed) = RunVad(test);
+                break;
+            case SmokeKind.AsrQwen3:
+                (text, audioSamples, audioRate, detail, passed) = RunAsrQwen3(test);
                 break;
             default:
                 throw new InvalidOperationException($"case kind {test.Kind}");
@@ -286,6 +293,45 @@ internal sealed class SmokeRunner
         }
     }
 
+    // ------------------------------------------------------------------ Qwen3 ASR
+
+    private (string Text, int? Samples, int? Rate, string Detail, bool Passed) RunAsrQwen3(SmokeCase test)
+    {
+        string projector = _paths.Model(test.Projector
+            ?? throw new InvalidDataException($"case '{test.Name}' needs a projector"));
+        using SpeechModel speech = SpeechModel.Open(
+            _paths.Model(test.Model), projector,
+            new SpeechOpenOptions { QuantizedResident = true });
+
+        float[] pcm = ReadClip(test, speech.SampleRate);
+        TranscriptionResult result = speech.Transcribe(pcm, new AsrOptions
+        {
+            Language = test.Language,
+            Vad = false,
+            WordTimestamps = false,
+            MaxNewTokens = test.MaxTokens,
+        });
+
+        return (result.Text, pcm.Length, speech.SampleRate,
+            result.IsSpeech ? "" : "no speech", result.IsSpeech);
+    }
+
+    // ------------------------------------------------------------------ VAD
+
+    private (string Text, int? Samples, int? Rate, string Detail, bool Passed) RunVad(SmokeCase test)
+    {
+        using var vad = new SileroVad(_paths.Model(test.Model));
+        float[] pcm = ReadClip(test, vad.SampleRate);
+        IReadOnlyList<VadSegment> segments = vad.DetectSpeech(pcm);
+        bool hasSpeech = segments.Count > 0;
+
+        string spans = string.Join(" ", segments.Select(s => $"{s.StartSeconds:F2}-{s.EndSeconds:F2}"));
+        if (hasSpeech != test.ExpectSpeech)
+            return (spans, pcm.Length, vad.SampleRate,
+                $"expected speech={test.ExpectSpeech}", false);
+        return (spans, pcm.Length, vad.SampleRate, "", true);
+    }
+
     // ------------------------------------------------------------------ text
 
     private async Task<(string Text, bool Passed, string Detail)> RunTextAsync(SmokeCase test)
@@ -423,6 +469,4 @@ internal sealed class SmokeRunner
     }
 
     public int ExitCode => _reports.Any(r => !r.Passed) ? 1 : 0;
-
-    internal static bool IsSpeechKind(SmokeKind kind) => kind is not SmokeKind.Text;
 }

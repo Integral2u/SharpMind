@@ -11,6 +11,8 @@ internal enum SmokeKind
     Tts,
     TtsRoundTrip,
     Text,
+    Vad,
+    AsrQwen3,
 }
 
 /// <summary>One local-model check from <c>manifest.json</c>.</summary>
@@ -50,6 +52,9 @@ internal sealed class SmokeCase
     /// <summary>Phrases that must all appear in the normalized output.</summary>
     public string[] Expect { get; set; } = [];
 
+    /// <summary>For a VAD case, whether speech is expected in the clip.</summary>
+    public bool ExpectSpeech { get; set; } = true;
+
     /// <summary>Minimum synthesized duration, if the case should produce speech.</summary>
     public double MinAudioSeconds { get; set; }
 
@@ -61,6 +66,8 @@ internal sealed class SmokeCase
         "tts" => SmokeKind.Tts,
         "tts-roundtrip" => SmokeKind.TtsRoundTrip,
         "text" => SmokeKind.Text,
+        "vad" => SmokeKind.Vad,
+        "asr-qwen3" => SmokeKind.AsrQwen3,
         _ => throw new InvalidDataException($"unknown case kind '{Kind}' in '{Name}'"),
     };
 }

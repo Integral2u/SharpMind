@@ -31,7 +31,26 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
     private readonly PreEncodeWeights _pre;
     private readonly BlockWeights[] _blocks;
     private readonly PromptWeights _prompt;
-    private readonly DecoderWeights _decoder;
+    private readonly DecoderWeights? _decoder;
+    private readonly AsrWeight? _ctcW;
+    private readonly float[]? _ctcB;
+    private SileroVad? _vad;
+
+    /// <summary>
+    /// Optional VAD attached to the structured transcription path. The
+    /// constructor attaches one found beside the model (or at
+    /// <c>SHARPMIND_VAD</c>); set to null to disable the default.
+    /// </summary>
+    public SileroVad? Vad
+    {
+        get => _vad;
+        set
+        {
+            if (ReferenceEquals(_vad, value)) return;
+            _vad?.Dispose();
+            _vad = value;
+        }
+    }
 
     public ConformerAsrRuntime(string modelPath)
     {
@@ -56,25 +75,38 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
             _blocks = new BlockWeights[_cfg.NumLayers];
             for (int i = 0; i < _blocks.Length; i++) _blocks[i] = BlockWeights.Load(_reader, _cfg, i);
             _prompt = _cfg.HasPrompt ? PromptWeights.Load(_reader) : null;
-            _decoder = DecoderWeights.Load(_reader, _cfg);
-
-            Check(_decoder.Embed, (long)_cfg.VocabSize * _cfg.PredEmbedDim, "decoder embed");
-            CheckWeight(_decoder.JointEncW, _cfg.DModel, _cfg.JointDim, "joint enc");
-            CheckWeight(_decoder.JointPredW, _cfg.PredHidden, _cfg.JointDim, "joint pred");
-            CheckWeight(_decoder.JointOutW, _cfg.JointDim, _cfg.JointOutputs, "joint out");
-            CheckWeight(_decoder.Wih[0], _cfg.PredEmbedDim, 4 * _cfg.PredHidden, "lstm0 ih");
-            CheckWeight(_decoder.Whh[0], _cfg.PredHidden, 4 * _cfg.PredHidden, "lstm0 hh");
-            for (int l = 1; l < _decoder.Wih.Length; l++)
+            if (_cfg.HeadType == AsrHeadType.Ctc)
             {
-                CheckWeight(_decoder.Wih[l], _cfg.PredHidden, 4 * _cfg.PredHidden, $"lstm{l} ih");
-                CheckWeight(_decoder.Whh[l], _cfg.PredHidden, 4 * _cfg.PredHidden, $"lstm{l} hh");
+                AsrTensorNames names = _cfg.Names;
+                _ctcW = AsrWeight.Load(_reader, names.CtcWeight);
+                _ctcB = _reader.ReadFloat32(names.CtcBias);
+                CheckWeight(_ctcW, _cfg.DModel, _ctcW.OutDim, "ctc");
             }
-            if (_decoder.CtcW is not null)
-                CheckWeight(_decoder.CtcW, _cfg.DModel, _decoder.CtcW.OutDim, "ctc");
+            else
+            {
+                _decoder = DecoderWeights.Load(_reader, _cfg);
+
+                Check(_decoder.Embed, (long)_cfg.VocabSize * _cfg.PredEmbedDim, "decoder embed");
+                CheckWeight(_decoder.JointEncW, _cfg.DModel, _cfg.JointDim, "joint enc");
+                CheckWeight(_decoder.JointPredW, _cfg.PredHidden, _cfg.JointDim, "joint pred");
+                CheckWeight(_decoder.JointOutW, _cfg.JointDim, _cfg.JointOutputs, "joint out");
+                CheckWeight(_decoder.Wih[0], _cfg.PredEmbedDim, 4 * _cfg.PredHidden, "lstm0 ih");
+                CheckWeight(_decoder.Whh[0], _cfg.PredHidden, 4 * _cfg.PredHidden, "lstm0 hh");
+                for (int l = 1; l < _decoder.Wih.Length; l++)
+                {
+                    CheckWeight(_decoder.Wih[l], _cfg.PredHidden, 4 * _cfg.PredHidden, $"lstm{l} ih");
+                    CheckWeight(_decoder.Whh[l], _cfg.PredHidden, 4 * _cfg.PredHidden, $"lstm{l} hh");
+                }
+                if (_decoder.CtcW is not null)
+                    CheckWeight(_decoder.CtcW, _cfg.DModel, _decoder.CtcW.OutDim, "ctc");
+            }
             CheckWeight(_pre.OutW, _cfg.SubsamplingChannels * PreEncodeBins(_cfg), _cfg.DModel, "pre_encode out");
+
+            _vad = SileroVad.TryOpenNextTo(modelPath);
         }
         catch
         {
+            _vad?.Dispose();
             _reader.Dispose();
             throw;
         }
@@ -108,6 +140,8 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
     /// </summary>
     public AsrStreamingSession StartStreaming(string language = "English", int groupChunks = 1)
     {
+        if (_cfg.HeadType == AsrHeadType.Ctc)
+            throw new NotSupportedException("A CTC-only checkpoint has no streaming decoder; use Transcribe.");
         if (!_cfg.CacheSupported || _cfg.ContextStyle != AsrContextStyle.ChunkedLimited)
             throw new NotSupportedException(
                 "This checkpoint is an offline conformer (full attention); use Transcribe instead of streaming.");
@@ -116,7 +150,8 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
 
     internal PreEncodeWeights PreEncodeWeightsCore => _pre;
     internal BlockWeights[] BlockWeightsCore => _blocks;
-    internal DecoderWeights DecoderWeightsCore => _decoder;
+    internal DecoderWeights DecoderWeightsCore => _decoder
+        ?? throw new NotSupportedException("This checkpoint is CTC-only; there is no predictor decoder.");
     internal float[] PosTableCore => _posTable;
     internal float[] MelFilterbank => _melFilterbank;
 
@@ -275,22 +310,23 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
 
     private int[] DecodeFrames(float[] prompted, int frames, int maxNewTokens,
         CancellationToken cancellationToken, List<int>? tokenFrames)
-        => DecodeMode == AsrDecodeMode.Ctc
+        => DecodeMode == AsrDecodeMode.Ctc || _cfg.HeadType == AsrHeadType.Ctc
             ? DecodeCtc(prompted, frames, cancellationToken, tokenFrames)
             : Decode(prompted, frames, maxNewTokens, cancellationToken, tokenFrames);
 
     private int[] DecodeCtc(float[] enc, int frames, CancellationToken cancellationToken,
         List<int>? tokenFrames)
     {
-        AsrWeight weight = _decoder.CtcW
+        AsrWeight weight = _ctcW ?? _decoder?.CtcW
             ?? throw new NotSupportedException("This checkpoint has no CTC head.");
+        float[]? bias = _ctcB ?? _decoder?.CtcB;
         var logits = new float[weight.OutDim];
         var tokens = new List<int>();
         int previous = -1;
         for (int t = 0; t < frames; t++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            LinearAt(weight, enc, t * _cfg.DModel, _decoder.CtcB, logits);
+            LinearAt(weight, enc, t * _cfg.DModel, bias, logits);
             int best = ArgMax(logits, 0, logits.Length);
             if (best != _cfg.BlankId && best != previous)
             {
@@ -321,6 +357,9 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
     public TranscriptionResult Transcribe(ReadOnlySpan<float> samples, AsrOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
+        if (options.Vad && _vad is not null)
+            return TranscribeWithVad(samples, options);
+
         double seconds = samples.Length / (double)_cfg.SampleRate;
 
         if (!options.WordTimestamps)
@@ -330,6 +369,84 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
         (string text, IReadOnlyList<AsrWord> words) = TranscribeWithWords(
             samples, options.Language, options.MaxNewTokens);
         return TranscriptionResult.FromWords(text, words, options.Language, seconds);
+    }
+
+    /// <summary>
+    /// Structured transcription with the VAD pass: leading/trailing silence is
+    /// dropped, only windows that overlap detected speech are decoded, and a
+    /// silent clip returns an empty, speechless result instead of hallucinated
+    /// words.
+    /// </summary>
+    private TranscriptionResult TranscribeWithVad(ReadOnlySpan<float> samples, AsrOptions options)
+    {
+        using SileroVad vad = _vad!.Fork();
+        IReadOnlyList<VadSegment> speech = vad.DetectSpeech(samples, options.VadOptions);
+        if (speech.Count == 0)
+            return new TranscriptionResult
+            {
+                Text = "",
+                Language = options.Language,
+                IsSpeech = false,
+            };
+
+        int rate = _cfg.SampleRate;
+        double duration = samples.Length / (double)rate;
+        int window = LongFormWindowSeconds * rate;
+        int overlap = LongFormOverlapSeconds * rate;
+        int pad = (int)(0.1 * rate);
+        int spanStart = Math.Max(0, (int)(speech[0].StartSeconds * rate) - pad);
+        int spanEnd = Math.Min(samples.Length, (int)(speech[^1].EndSeconds * rate) + pad);
+        int spanLength = spanEnd - spanStart;
+        if (spanLength <= 0) return TranscriptionResult.Empty;
+
+        var parts = new List<string>();
+        var words = new List<AsrWord>();
+        foreach ((int relativeStart, int length) in PlanWindows(spanLength, window, overlap))
+        {
+            int start = spanStart + relativeStart;
+            double startSeconds = start / (double)rate;
+            double endSeconds = (start + length) / (double)rate;
+
+            bool hasSpeech = false;
+            foreach (VadSegment segment in speech)
+            {
+                if (segment.EndSeconds <= startSeconds || segment.StartSeconds >= endSeconds) continue;
+                hasSpeech = true;
+                break;
+            }
+            if (!hasSpeech) continue;
+
+            if (options.WordTimestamps)
+            {
+                (string text, IReadOnlyList<AsrWord> windowWords) = TranscribeWithWords(
+                    samples.Slice(start, length), options.Language, options.MaxNewTokens);
+                parts.Add(text);
+                foreach (AsrWord word in windowWords)
+                {
+                    var shifted = new AsrWord(
+                        word.Text, word.StartSeconds + startSeconds, word.EndSeconds + startSeconds);
+                    // The overlap decodes the same speech twice; keep the first copy.
+                    if (words.Count > 0)
+                    {
+                        AsrWord previous = words[^1];
+                        if (string.Equals(previous.Text, shifted.Text, StringComparison.OrdinalIgnoreCase) &&
+                            Math.Abs(previous.StartSeconds - shifted.StartSeconds) < 0.5)
+                            continue;
+                    }
+                    words.Add(shifted);
+                }
+            }
+            else
+            {
+                parts.Add(TranscribeWindow(
+                    samples.Slice(start, length), options.Language, options.MaxNewTokens, default));
+            }
+        }
+
+        string transcript = Lfm3AudioRuntime.MergeTranscripts(parts);
+        return options.WordTimestamps
+            ? TranscriptionResult.FromWords(transcript, words, options.Language, duration)
+            : TranscriptionResult.FromText(transcript, options.Language, duration);
     }
 
     public TranscriptionResult TranscribeWav(string path, AsrOptions options)
@@ -347,6 +464,8 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
 
     public void Dispose()
     {
+        _vad?.Dispose();
+        _vad = null;
         _reader.Dispose();
         foreach (AsrWeight weight in EnumerateWeights())
             weight.Dispose();
@@ -374,6 +493,8 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
             yield return _prompt.W0;
             yield return _prompt.W2;
         }
+        if (_ctcW is not null) yield return _ctcW;
+        if (_decoder is null) yield break;
         foreach (AsrWeight weight in _decoder.Wih) yield return weight;
         foreach (AsrWeight weight in _decoder.Whh) yield return weight;
         yield return _decoder.JointEncW;
@@ -768,6 +889,17 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
             _emb = new float[cfg.PredEmbedDim];
             _gates = new float[4 * p];
             _recurrent = new float[4 * p];
+        }
+
+        /// <summary>Clears the recurrent state; the next <see cref="Step"/> starts a fresh phrase.</summary>
+        public void Reset()
+        {
+            for (int layer = 0; layer < _h.Length; layer++)
+            {
+                Array.Clear(_h[layer]);
+                Array.Clear(_c[layer]);
+            }
+            Array.Clear(_emb);
         }
 
         public void Step(int token)
@@ -1206,8 +1338,10 @@ public sealed class ConformerAsrRuntime : IAsrRuntime
                 JointPredB = r.ReadFloat32(n.JointPredBias),
                 JointOutW = AsrWeight.Load(r, n.JointOutWeight),
                 JointOutB = r.ReadFloat32(n.JointOutBias),
-                CtcW = cfg.HasCtc ? AsrWeight.Load(r, "ctc.weight") : null,
-                CtcB = cfg.HasCtc ? r.ReadFloat32("ctc.bias") : null,
+                CtcW = cfg.HasCtc && cfg.HeadType != AsrHeadType.Ctc
+                    ? AsrWeight.Load(r, n.CtcWeight) : null,
+                CtcB = cfg.HasCtc && cfg.HeadType != AsrHeadType.Ctc
+                    ? r.ReadFloat32(n.CtcBias) : null,
             };
         }
     }

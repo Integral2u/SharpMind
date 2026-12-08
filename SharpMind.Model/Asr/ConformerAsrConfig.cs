@@ -10,6 +10,9 @@ public enum AsrHeadType
 
     /// <summary>Token-and-duration: the joint adds duration-bin logits.</summary>
     Tdt,
+
+    /// <summary>CTC-only: the encoder feeds a linear CTC head, with no predictor or joint.</summary>
+    Ctc,
 }
 
 /// <summary>Attention pattern of the conformer encoder.</summary>
@@ -228,7 +231,9 @@ public sealed class ConformerAsrConfig
             MaxSymbolsPerStep = (int)LongAny(meta, 10,
                 "stt.parakeet.tdt.max_symbols", "parakeet.max_symbols"),
             AutoPromptId = -1,
-            HeadType = durations.Length > 0 ? AsrHeadType.Tdt : AsrHeadType.Rnnt,
+            HeadType = ParseHead(StringAny(meta,
+                durations.Length > 0 ? "tdt" : "rnnt",
+                "stt.parakeet.head_kind", "parakeet.head_kind")),
             ContextStyle = AsrContextStyle.Regular,
             ConvNorm = string.Equals(
                 StringAny(meta, "batch_norm", "stt.parakeet.encoder.conv_norm_type", "parakeet.conv_norm"),
@@ -242,7 +247,7 @@ public sealed class ConformerAsrConfig
                 : AsrMelNormalization.None,
             CausalBlockConv = false,
             CacheSupported = false,
-            HasCtc = meta.Tensors.Any(t => t.Name == "ctc.weight"),
+            HasCtc = meta.Tensors.Any(t => t.Name is "ctc.weight" or "head.ctc.weight"),
             Durations = durations,
             Vocab = vocab,
             PromptIds = new Dictionary<string, int>(),
@@ -327,7 +332,7 @@ public sealed class ConformerAsrConfig
             CausalBlockConv = causalConv,
             CacheSupported = meta.GetLong("asr.encoder.cache_supported",
                 style == AsrContextStyle.ChunkedLimited ? 1 : 0) != 0,
-            HasCtc = meta.Tensors.Any(t => t.Name == "ctc.weight"),
+            HasCtc = meta.Tensors.Any(t => t.Name is "ctc.weight" or "head.ctc.weight"),
             Durations = durations,
             Vocab = vocab,
             PromptIds = prompts,
@@ -346,7 +351,9 @@ public sealed class ConformerAsrConfig
     }
 
     private static AsrHeadType ParseHead(string value) =>
-        value.Equals("tdt", StringComparison.OrdinalIgnoreCase) ? AsrHeadType.Tdt : AsrHeadType.Rnnt;
+        value.Equals("tdt", StringComparison.OrdinalIgnoreCase) ? AsrHeadType.Tdt
+        : value.Equals("ctc", StringComparison.OrdinalIgnoreCase) ? AsrHeadType.Ctc
+        : AsrHeadType.Rnnt;
 
     private static AsrContextStyle ParseContextStyle(string value) =>
         value.Equals("regular", StringComparison.OrdinalIgnoreCase)

@@ -1,3 +1,5 @@
+using SharpMind.Model.Audio;
+
 namespace SharpMind.Model.Speech;
 
 /// <summary>
@@ -25,6 +27,9 @@ public sealed record AsrOptions
     /// report "no speech" instead of hallucinating on silence.
     /// </summary>
     public bool Vad { get; init; } = true;
+
+    /// <summary>Threshold and timing knobs for the VAD pass.</summary>
+    public VadOptions VadOptions { get; init; } = new();
 
     /// <summary>Fill <see cref="TranscriptionResult.Words"/> when the runtime can.</summary>
     public bool WordTimestamps { get; init; } = true;

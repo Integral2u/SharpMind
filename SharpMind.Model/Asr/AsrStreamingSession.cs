@@ -1,4 +1,5 @@
 using System.Numerics;
+using SharpMind.Model.Audio;
 
 namespace SharpMind.Model.Asr;
 
@@ -59,6 +60,14 @@ public sealed class AsrStreamingSession : IDisposable
     private bool _completed;
     private bool _disposed;
 
+    private readonly float[] _vadFrame = new float[SileroVad.FrameSamples];
+    private int _vadFill;
+    private bool _hadSpeech;
+    private bool _inLongSilence;
+    private double _silenceSeconds;
+    private SileroVad? _vad;
+    private bool _ownsVad;
+
     internal AsrStreamingSession(ConformerAsrRuntime runtime, string language, int groupChunks)
     {
         ArgumentNullException.ThrowIfNull(runtime);
@@ -92,10 +101,45 @@ public sealed class AsrStreamingSession : IDisposable
         _predProj = new float[_cfg.JointDim];
         _joined = new float[_cfg.JointDim];
         _logits = new float[_cfg.VocabSize];
+        if (runtime.Vad is not null)
+        {
+            // Each stream scores independently; the runtime's VAD may serve
+            // another stream or a batch call at the same time.
+            _vad = runtime.Vad.Fork();
+            _ownsVad = true;
+        }
     }
 
     /// <summary>Language hint this session was started with.</summary>
     public string Language { get; }
+
+    /// <summary>
+    /// VAD used to gate silent chunks. Starts as a fork of the runtime's VAD
+    /// (attached from a Silero GGUF beside the model); null disables gating.
+    /// </summary>
+    public SileroVad? Vad
+    {
+        get => _vad;
+        set
+        {
+            if (ReferenceEquals(_vad, value)) return;
+            if (_ownsVad) _vad?.Dispose();
+            _vad = value;
+            _ownsVad = false;
+        }
+    }
+
+    /// <summary>Gate decoding on silence and reset the predictor after a long pause.</summary>
+    public bool VadEnabled { get; set; } = true;
+
+    /// <summary>Threshold and timing knobs for the streaming VAD pass.</summary>
+    public VadOptions VadOptions { get; set; } = new();
+
+    /// <summary>Silence after which the predictor is reset so it cannot carry context across a pause.</summary>
+    public double SilenceResetSeconds { get; set; } = 2.0;
+
+    /// <summary>True when the whole stream held no detected speech.</summary>
+    public bool NoSpeech => VadEnabled && Vad is not null && !_hadSpeech;
 
     /// <summary>320 ms chunks encoded per step (1 = lowest latency).</summary>
     public int GroupChunks { get; }
@@ -159,6 +203,7 @@ public sealed class AsrStreamingSession : IDisposable
         ThrowIfCompleted();
         if (samples.Length > 0)
         {
+            TrackVad(samples);
             EnsurePcmCapacity(_pcmLength + samples.Length);
             samples.CopyTo(_pcm.AsSpan(_pcmLength));
             _pcmLength += samples.Length;
@@ -175,6 +220,14 @@ public sealed class AsrStreamingSession : IDisposable
         ThrowIfCompleted();
         Pump(final: true);
         _completed = true;
+        if (NoSpeech)
+        {
+            // The stream only ever held silence; drop anything the joint emitted.
+            _tokens.Clear();
+            _tokenFrames.Clear();
+            _words = null;
+            _wordsTokenCount = -1;
+        }
         return Text;
     }
 
@@ -182,6 +235,12 @@ public sealed class AsrStreamingSession : IDisposable
     {
         _disposed = true;
         _completed = true;
+        if (_ownsVad)
+        {
+            _vad?.Dispose();
+            _ownsVad = false;
+        }
+        _vad = null;
     }
 
     private void ThrowIfCompleted()
@@ -313,7 +372,8 @@ public sealed class AsrStreamingSession : IDisposable
         long t2 = Profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         float[] prompted = _runtime.ApplyPrompt(x, t, _promptId);
         long t3 = Profile ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-        DecodeFrames(prompted, t);
+        if (!VadSaysSilence())
+            DecodeFrames(prompted, t);
         if (Profile)
         {
             long t4 = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -326,6 +386,51 @@ public sealed class AsrStreamingSession : IDisposable
         _channelLength = Math.Min(_leftContext, _channelLength + t);
         EncodedFrames += t;
     }
+
+    /// <summary>
+    /// Scores the newly accepted audio in 512-sample VAD frames. Silence is
+    /// tracked separately from the encoder so the decoder can be gated without
+    /// disturbing the cache-aware chunk grid.
+    /// </summary>
+    private void TrackVad(ReadOnlySpan<float> samples)
+    {
+        SileroVad? vad = Vad;
+        if (!VadEnabled || vad is null) return;
+
+        int offset = 0;
+        while (offset < samples.Length)
+        {
+            int take = Math.Min(SileroVad.FrameSamples - _vadFill, samples.Length - offset);
+            samples.Slice(offset, take).CopyTo(_vadFrame.AsSpan(_vadFill));
+            _vadFill += take;
+            offset += take;
+            if (_vadFill < SileroVad.FrameSamples) break;
+
+            float probability = vad.ScoreFrame(_vadFrame);
+            _vadFill = 0;
+            if (probability >= VadOptions.Threshold)
+            {
+                _hadSpeech = true;
+                _inLongSilence = false;
+                _silenceSeconds = 0;
+            }
+            else if (_hadSpeech)
+            {
+                _silenceSeconds += SileroVad.FrameSamples / (double)vad.SampleRate;
+                if (!_inLongSilence && _silenceSeconds >= SilenceResetSeconds)
+                {
+                    // Do not let the predictor carry the last phrase across a pause.
+                    _inLongSilence = true;
+                    _predictor.Reset();
+                    _predictor.Step(-1);
+                }
+            }
+        }
+    }
+
+    private bool VadSaysSilence() =>
+        VadEnabled && Vad is not null &&
+        (!_hadSpeech || _inLongSilence || _silenceSeconds >= 0.5);
 
     /// <summary>
     /// Relative-position projection for a chunk geometry, memoised per pos_len

@@ -30,6 +30,7 @@ public sealed class Lfm3AudioRuntime : IAsrRuntime
     private readonly Lfm3AudioEncoder _encoder;
     private readonly bool _ownsModel;
     private readonly int _audioTokenId;
+    private SileroVad? _vad;
     private bool _disposed;
 
     public Lfm3AudioRuntime(
@@ -54,6 +55,23 @@ public sealed class Lfm3AudioRuntime : IAsrRuntime
         _encoder = new Lfm3AudioEncoder(_reader);
         _ownsModel = ownsModel;
         _audioTokenId = ResolveAudioTokenId(tokenizer);
+        _vad = SileroVad.TryOpenNextTo(projectorPath);
+    }
+
+    /// <summary>
+    /// Optional VAD attached to the structured transcription path. The
+    /// constructor attaches one found beside the projector (or its parent
+    /// folder, or <c>SHARPMIND_VAD</c>); set to null to disable the default.
+    /// </summary>
+    public SileroVad? Vad
+    {
+        get => _vad;
+        set
+        {
+            if (ReferenceEquals(_vad, value)) return;
+            _vad?.Dispose();
+            _vad = value;
+        }
     }
 
     /// <summary>
@@ -182,9 +200,43 @@ public sealed class Lfm3AudioRuntime : IAsrRuntime
     public TranscriptionResult Transcribe(ReadOnlySpan<float> samples, AsrOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
+        if (options.Vad && _vad is not null)
+            return TranscribeWithVad(samples, options);
+
         string text = Transcribe(samples, options.Language, options.MaxNewTokens);
         return TranscriptionResult.FromText(
             text, options.Language, samples.Length / (double)InputSampleRate);
+    }
+
+    private TranscriptionResult TranscribeWithVad(ReadOnlySpan<float> samples, AsrOptions options)
+    {
+        using SileroVad vad = _vad!.Fork();
+        IReadOnlyList<VadSegment> speech = vad.DetectSpeech(samples, options.VadOptions);
+        if (speech.Count == 0)
+            return new TranscriptionResult
+            {
+                Text = "",
+                Language = options.Language,
+                IsSpeech = false,
+            };
+
+        int pad = InputSampleRate / 10;
+        int start = Math.Max(0, (int)(speech[0].StartSeconds * InputSampleRate) - pad);
+        int end = Math.Min(samples.Length, (int)(speech[^1].EndSeconds * InputSampleRate) + pad);
+        if (end <= start) return TranscriptionResult.Empty;
+
+        string text = Transcribe(
+            samples.Slice(start, end - start), options.Language, options.MaxNewTokens);
+        if (string.IsNullOrWhiteSpace(text)) return TranscriptionResult.Empty;
+
+        return new TranscriptionResult
+        {
+            Text = text,
+            Segments = [new AsrSegment(text.Trim(), start / (double)InputSampleRate,
+                end / (double)InputSampleRate)],
+            Language = options.Language,
+            IsSpeech = true,
+        };
     }
 
     public TranscriptionResult TranscribeWav(string path, AsrOptions options)
@@ -401,6 +453,8 @@ public sealed class Lfm3AudioRuntime : IAsrRuntime
     {
         if (_disposed) return;
         _disposed = true;
+        _vad?.Dispose();
+        _vad = null;
         _encoder.Dispose();
         _reader.Dispose();
         if (_ownsModel) _model.Dispose();

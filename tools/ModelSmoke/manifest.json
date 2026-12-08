@@ -56,12 +56,76 @@
       "expect": ["hello"]
     },
     {
+      "name": "parakeet-ctc-0.6b",
+      "kind": "asr",
+      "model": "parakeet-ctc-0.6b-Q8_0.gguf",
+      "audio": "speech-064555.wav",
+      "decode": "ctc",
+      "expect": ["hello"]
+    },
+    {
+      "name": "parakeet-ctc-1.1b",
+      "kind": "asr",
+      "model": "parakeet-ctc-1.1b-Q8_0.gguf",
+      "audio": "speech-064555.wav",
+      "decode": "ctc",
+      "expect": ["hello"]
+    },
+    {
+      "name": "parakeet-rnnt-0.6b",
+      "kind": "asr",
+      "model": "parakeet-rnnt-0.6b-Q8_0.gguf",
+      "audio": "speech-064555.wav",
+      "expect": ["hello"]
+    },
+    {
+      "name": "parakeet-rnnt-1.1b",
+      "kind": "asr",
+      "model": "parakeet-rnnt-1.1b-Q8_0.gguf",
+      "audio": "speech-064555.wav",
+      "expect": ["hello"]
+    },
+    {
       "name": "lfm3-audio-batch",
       "kind": "asr-llm",
       "model": "LFM3-Audio-2B-Q8_0.gguf",
       "projector": "LFM3-Audio-2B/mmproj-LFM3-Audio-2B-Q8_0.gguf",
       "audio": "speech-064555.wav",
       "expect": ["hello"]
+    },
+    {
+      "name": "qwen3-asr-hello",
+      "kind": "asr-qwen3",
+      "model": "Qwen3-ASR-0.6B/Qwen3-ASR-0.6B-Q8_0.gguf",
+      "projector": "Qwen3-ASR-0.6B/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf",
+      "audio": "speech-064555.wav",
+      "language": "en",
+      "maxTokens": 64,
+      "expect": ["hello"]
+    },
+    {
+      "name": "qwen3-asr-jfk",
+      "kind": "asr-qwen3",
+      "model": "Qwen3-ASR-0.6B/Qwen3-ASR-0.6B-Q8_0.gguf",
+      "projector": "Qwen3-ASR-0.6B/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf",
+      "audio": "LFM3-Audio-2B/jfk-6s.wav",
+      "language": "en",
+      "maxTokens": 64,
+      "expect": ["ask", "americans"]
+    },
+    {
+      "name": "silero-vad-hello",
+      "kind": "vad",
+      "model": "silero-vad-v6.2-F32.gguf",
+      "audio": "speech-064555.wav",
+      "expectSpeech": true
+    },
+    {
+      "name": "silero-vad-silence",
+      "kind": "vad",
+      "model": "silero-vad-v6.2-F32.gguf",
+      "audio": "LFM3-Audio-2B/silence-4s.wav",
+      "expectSpeech": false
     },
     {
       "name": "zonos3-tts",

@@ -254,6 +254,7 @@ namespace SharpMind.Model.Layers.Attention;
         return architecture.ToLowerInvariant() switch
         {
             "qwen" or "qwen2" or "qwen2moe" or "qwen3" or "qwen35" or "qwen35moe" or "qwen3moe" => true,
+            "qwen3vl" or "qwen3vlmoe" => true,
             "gemma" or "gemma2" or "gemma3" or "gemma3n" or "gemma4" => true,
             "phi2" or "phi3" => true,
             "stablelm" or "gptneox" or "starcoder2" or "olmo2" or "nemotron" or "exaone" => true,

@@ -71,6 +71,23 @@ public static class SpeechModelLoader
                 ZonosTts: false);
         }
 
+        if (Qwen3AsrEncoder.IsQwen3AsrProjector(resolvedProjector))
+        {
+            return new SpeechDescriptor(
+                SpeechModelKind.AudioLlmAsr,
+                16_000,
+                Languages: Qwen3AsrRuntime.SupportedLanguages,
+                Streaming: false,
+                WordTimestamps: false,
+                LanguageDetection: true,
+                ContextBiasing: true,
+                Voices: [],
+                modelPath,
+                resolvedProjector,
+                ZonosTts: false,
+                Qwen3Asr: true);
+        }
+
         if (Zonos3TtsRuntime.IsTtsProjector(resolvedProjector))
         {
             return new SpeechDescriptor(
@@ -126,6 +143,14 @@ public static class SpeechModelLoader
         LoadedBackbone backbone = LoadBackbone(descriptor.ModelPath, options);
         try
         {
+            if (descriptor.Kind == SpeechModelKind.AudioLlmAsr && descriptor.Qwen3Asr)
+            {
+                var runtime = new Qwen3AsrRuntime(
+                    backbone.Model, backbone.Tokenizer, backbone.Config, descriptor.ProjectorPath!);
+                return new SpeechModel(descriptor.ToCapabilities(), runtime, tts: null,
+                    backbone.Model, backbone.Weights);
+            }
+
             if (descriptor.Kind == SpeechModelKind.AudioLlmAsr)
             {
                 var runtime = new Lfm3AudioRuntime(
@@ -208,6 +233,9 @@ public static class SpeechModelLoader
         string? audio = Lfm3AudioRuntime.FindProjector(modelPath);
         if (audio is not null) return audio;
 
+        string? qwen = FindQwen3Projector(modelPath);
+        if (qwen is not null) return qwen;
+
         var candidates = new List<string>();
         candidates.AddRange(Directory.EnumerateFiles(directory, "mmproj-*.gguf", SearchOption.TopDirectoryOnly));
         foreach (string child in Directory.EnumerateDirectories(directory))
@@ -215,6 +243,22 @@ public static class SpeechModelLoader
 
         return candidates
             .Where(path => Zonos3TtsRuntime.IsTtsProjector(path) || Lfm3TtsRuntime.IsTtsProjector(path))
+            .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
+            .FirstOrDefault();
+    }
+
+    private static string? FindQwen3Projector(string modelPath)
+    {
+        string? directory = Path.GetDirectoryName(Path.GetFullPath(modelPath));
+        if (string.IsNullOrEmpty(directory) || !Directory.Exists(directory)) return null;
+
+        var candidates = new List<string>();
+        candidates.AddRange(Directory.EnumerateFiles(directory, "mmproj-*.gguf", SearchOption.TopDirectoryOnly));
+        foreach (string child in Directory.EnumerateDirectories(directory))
+            candidates.AddRange(Directory.EnumerateFiles(child, "mmproj-*.gguf", SearchOption.TopDirectoryOnly));
+
+        return candidates
+            .Where(Qwen3AsrEncoder.IsQwen3AsrProjector)
             .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
             .FirstOrDefault();
     }
@@ -235,7 +279,8 @@ internal sealed record SpeechDescriptor(
     IReadOnlyList<string> Voices,
     string ModelPath,
     string? ProjectorPath,
-    bool ZonosTts)
+    bool ZonosTts,
+    bool Qwen3Asr = false)
 {
     public SpeechCapabilities ToCapabilities() => new()
     {

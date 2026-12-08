@@ -8,6 +8,51 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Unified speech facade** - `SharpMind.Model.Speech` adds `SpeechModel`
+  with `Inspect`/`Open`, capability discovery (kind, sample rate, languages,
+  streaming, word timestamps, language detection, bias context, voices),
+  `AsrOptions` and `TranscriptionResult` (text, words, segments, resolved
+  language, no-speech). It routes conformer ASR, LFM3-Audio ASR,
+  Qwen3-ASR, ZONOS3 and LFM3-Audio TTS through one type while every existing
+  `string` API keeps its signature. `IAsrRuntime` gains
+  `TranscriptionResult` overloads (taking `AsrOptions`, since C# cannot overload
+  on return type), with default implementations and overrides in the conformer,
+  LFM3-Audio and Qwen3-ASR runtimes.
+
+- **Silero VAD v6.2** - `SileroVad` runs the checkpoint straight from its 1.2 MB
+  GGUF: the STFT basis, four stride-2 conv blocks, the 128-wide LSTM cell and
+  the sigmoid head produce one speech probability per 32 ms frame.
+  `VadOptions`/`VadSegment` and `DetectSpeech` expose padded, de-noised runs.
+  The structured transcription path trims leading/trailing silence, decodes only
+  windows that overlap speech, and returns an empty speechless result for a
+  silent clip. Streaming sessions gate their decoder on silence and reset the
+  RNNT predictor after two seconds without speech so a pause cannot seed
+  hallucinated words. On by default (`AsrOptions.Vad`, `AsrStreamingSession.VadEnabled`);
+  set it false to reproduce the previous batch output exactly.
+
+- **Parakeet CTC-only checkpoints** - the conformer runtime now loads pure CTC
+  heads (`stt.parakeet.head_kind=ctc`, `head.ctc.weight`/`head.ctc.bias`) with
+  no predictor or joint network, picking the CTC path automatically. Verified
+  on `parakeet-ctc-0.6b` and `parakeet-ctc-1.1b`, alongside the existing
+  `parakeet-rnnt-0.6b`/`-1.1b` transducers.
+
+- **Qwen3-ASR 0.6B** - `Qwen3AsrRuntime` pairs the `qwen3vl` text decoder with
+  the Qwen3-ASR `mmproj` encoder: Whisper-style 128-bin log-mel, three conv
+  subsamplers, sinusoidal positions, 18 bidirectional attention blocks and the
+  two-layer projector. The encoder rows replace the `<|audio_pad|>` embeddings,
+  then the decoder generates the transcript. Supports the 30 advertised
+  languages plus auto detection, and puts `AsrOptions.Context` in the system
+  message. No word timestamps or streaming (the checkpoint has neither).
+  Verified against llama.cpp on the 2.8 s clip ("Hello, hello from the new
+  texts."), JFK and a German clip.
+
+- **Local model smoke harness** - `tools/ModelSmoke` reads a manifest of ASR,
+  streaming, audio-LLM, TTS round-trip, VAD and text cases, prints per-case
+  wall time/real-time factor/working set, and writes bench JSON. The same ASR
+  paths are covered by opt-in xUnit tests (`SHARPMIND_SMOKE=1`) and
+  `scripts/model-smoke.ps1`, so real-model regressions are caught without
+  making CI depend on model downloads.
+
 - **Nemotron ASR (cache-aware FastConformer-RNNT)** - `ConformerAsrRuntime`
   implements `IAsrRuntime` for NVIDIA's `asr` GGUF checkpoints in managed code:
   the checkpoint's own 128-bin mel filterbank with NeMo's `log(x + 2^-24)`
@@ -119,6 +164,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   passed to the K-quant kernel; the decode matches the matching `VecDot*` and
   `Read*` CPU oracles. Rows that are not a multiple of 256 still use the host
   path.
+
+### Fixed
+
+- **Qwen3-VL rotary convention** - `qwen3vl`/`qwen3vlmoe` now use the NeoX
+  `(d, d + ropeDim/2)` pairing instead of the adjacent default. The previous
+  convention left the model locally fluent but unable to use position, which
+  surfaced as repeated tokens; Qwen3-ASR transcribed correctly only after the
+  fix.
 
 ## [1.1.3.0] - 2026-12-05
 

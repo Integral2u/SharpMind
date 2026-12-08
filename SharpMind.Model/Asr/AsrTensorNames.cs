@@ -123,4 +123,11 @@ internal sealed class AsrTensorNames
     public string JointOutBias => _layout == AsrTensorLayout.Nvidia
         ? "joint.joint_net.2.bias"
         : "joint.out.bias";
+
+    /// <summary>CTC head weight; the transcribe.cpp parakeet files nest it under head.</summary>
+    public string CtcWeight =>
+        _layout == AsrTensorLayout.ParakeetHandy ? "head.ctc.weight" : "ctc.weight";
+
+    public string CtcBias =>
+        _layout == AsrTensorLayout.ParakeetHandy ? "head.ctc.bias" : "ctc.bias";
 }

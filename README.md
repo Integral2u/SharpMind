@@ -215,7 +215,7 @@ _* LFM3-1.7B was added in 1.1.1.0 as a single-run text smoke check. The tri-hybr
 |---|---|---|
 | Text chat | Yes | LFM3 text backbone loads and a templated smoke run is coherent. |
 | Image input / VL | Yes (LFM3-VL) | The vision `mmproj` supplies the encoder and the 2x2 merge projector. |
-| Audio input / ASR | Yes (LFM3-Audio, Nemotron, Parakeet) | LFM3-Audio uses its `mmproj` encoder; `asr` GGUFs run through `ConformerAsrRuntime` (FastConformer + RNNT/TDT) with no projector. Nemotron streams cache-aware; Parakeet TDT is offline full-attention. |
+| Audio input / ASR | Yes (LFM3-Audio, Nemotron, Parakeet, Qwen3-ASR) | LFM3-Audio and Qwen3-ASR use their `mmproj` encoder; `asr`/`parakeet` GGUFs run through `ConformerAsrRuntime` (FastConformer + RNNT/TDT/CTC) with no projector. Nemotron streams cache-aware; Parakeet is offline full-attention; Qwen3-ASR is an audio-LLM decoder with 30 languages. |
 | Speech output / TTS | Yes | ZONOS3-Mini at 44.1 kHz through the ZAC codec, and LFM3-Audio at 24 kHz through LiquidCodec, both from the model's `mmproj`. |
 
 ### Speech models
@@ -227,6 +227,51 @@ _* LFM3-1.7B was added in 1.1.1.0 as a single-run text smoke check. The tri-hybr
 | Nemotron-3.5-ASR-Streaming-0.6B | `ConformerAsrRuntime` | Text | Cache-aware FastConformer-RNNT `asr` GGUF; 39 languages via the prompt MLP; batch, long-form, streaming sessions, and word spans. |
 | Parakeet-TDT-0.6B-v3 | `ConformerAsrRuntime` | Text | Offline FastConformer with a token-and-duration transducer; 25 European languages; full attention, batch + long-form. |
 | Parakeet-TDT-CTC-110M / 1.1B | `ConformerAsrRuntime` | Text | TDT + auxiliary CTC heads; reads both the transcribe.cpp and CrispASR GGUF conventions; `DecodeMode` picks TDT or CTC. |
+| Parakeet-CTC-0.6B / 1.1B | `ConformerAsrRuntime` | Text | CTC-only offline FastConformer; the runtime detects `head_kind=ctc` and loads the `head.ctc` weights with no predictor/joint. |
+| Parakeet-RNNT-0.6B / 1.1B | `ConformerAsrRuntime` | Text | Plain RNNT transducers over the same encoder; batch and long-form. |
+| Qwen3-ASR-0.6B | `Qwen3AsrRuntime` | Text | Qwen3 decoder + `mmproj` audio encoder; 30 languages plus auto detection; accepts bias context in the system message; no word timestamps or streaming. |
+
+### Unified speech API
+
+`SharpMind.Model.Speech.SpeechModel` detects the speech family from the GGUF
+metadata and builds the right runtime, so a host no longer branches on
+`asr` vs `mmproj` vs TTS:
+
+```csharp
+SpeechCapabilities caps = SpeechModel.Inspect(backbone, projector);
+using SpeechModel speech = SpeechModel.Open(backbone, projector);
+
+TranscriptionResult result = speech.TranscribeWav("clip.wav", new AsrOptions
+{
+    Language = "en",
+    Context = "SharpMind, Nemotron, Parakeet", // where supported
+});
+
+Console.WriteLine($"{result.Text} ({result.Words.Count} words, speech={result.IsSpeech})");
+```
+
+Every existing `string` overload (`Transcribe`, `TranscribeWav`, `Synthesize`)
+keeps working unchanged. The result overloads differ by taking `AsrOptions`, so
+`Transcribe(samples)` still resolves to the original string method.
+
+### Voice activity detection
+
+`SileroVad` (Silero v6.2 GGUF, 1.2 MB) scores one probability per 32 ms frame.
+Batch transcription trims leading/trailing silence, decodes only windows that
+overlap speech, and returns `IsSpeech = false` for a silent clip. Streaming
+gates decoding on silent chunks and resets the predictor after two seconds of
+silence. VAD is on by default; pass `new AsrOptions { Vad = false }` (or set
+`session.VadEnabled = false`) for the exact previous behaviour. Point
+`SHARPMIND_VAD` at the GGUF or place `silero-vad*.gguf` beside the speech model.
+
+### Local model smoke
+
+`scripts/model-smoke.ps1` (or `dotnet run --project tools/ModelSmoke`) runs the
+manifest in `tools/ModelSmoke/manifest.json` against local GGUFs: ASR batch and
+streaming, audio-LLM ASR, TTS round-trip, VAD and text cases. It prints wall
+time, real-time factor and working set, and `--bench` writes the same numbers as
+JSON. The opt-in xUnit tests use the same files (`SHARPMIND_SMOKE=1` plus
+`SHARPMIND_MODELS`/`SHARPMIND_AUDIO`), so CI stays self-contained.
 
 The Speech panel in Studio prints the resolved runtime, sample rate and projector before synthesizing, so a model/projector mismatch is visible before generating.
 
