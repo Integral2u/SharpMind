@@ -460,6 +460,7 @@ internal sealed class SmokeRunner
         var options = new JsonSerializerOptions
         {
             WriteIndented = true,
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
             DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         };
         string? directory = Path.GetDirectoryName(Path.GetFullPath(path));

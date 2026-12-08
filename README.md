@@ -268,10 +268,11 @@ silence. VAD is on by default; pass `new AsrOptions { Vad = false }` (or set
 
 `scripts/model-smoke.ps1` (or `dotnet run --project tools/ModelSmoke`) runs the
 manifest in `tools/ModelSmoke/manifest.json` against local GGUFs: ASR batch and
-streaming, audio-LLM ASR, TTS round-trip, VAD and text cases. It prints wall
-time, real-time factor and working set, and `--bench` writes the same numbers as
-JSON. The opt-in xUnit tests use the same files (`SHARPMIND_SMOKE=1` plus
-`SHARPMIND_MODELS`/`SHARPMIND_AUDIO`), so CI stays self-contained.
+streaming, audio-LLM ASR, TTS round-trip, VAD and text cases. Each case loads
+its model independently, so the reported wall time and real-time factor include
+that load; `--bench` writes the same numbers as JSON. The opt-in xUnit tests use
+the same files (`SHARPMIND_SMOKE=1` plus `SHARPMIND_MODELS`/`SHARPMIND_AUDIO`),
+so CI stays self-contained.
 
 The Speech panel in Studio prints the resolved runtime, sample rate and projector before synthesizing, so a model/projector mismatch is visible before generating.
 
