@@ -53,6 +53,7 @@ static int Dtypes(string[] args)
 
 static int Device()
 {
+    Console.WriteLine($"host-dtype-env: {Environment.GetEnvironmentVariable("SHARPMIND_GPU_HOST_DTYPE") ?? "<null>"}");
     Console.WriteLine($"backend-hint: {GpuDevice.BackendHint() ?? "<none>"}");
     GpuDevice? device = GpuDevice.TryCreate(out string? reason);
     if (device is null)
