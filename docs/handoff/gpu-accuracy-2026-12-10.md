@@ -14,7 +14,7 @@ Artifacts: `/root/results` on the instance and a local copy at
 
 | Case | Result |
 |---|---|
-| GPU test subset (inference, quant, GEMM, attention, norm, rope, elementwise, gate, linear, profiler) | **796 passed, 0 failed** in 16 s |
+| GPU test subset (inference, quant, GEMM, attention, norm, rope, elementwise, gate, linear, profiler) | **801 passed, 0 failed** in 20 s |
 | Q8_0 full model vs exact CPU, 32 greedy steps, cuBLAS | **pass**: top1 32/32, maxAbs `7.9e-5`, cosine `1.0` |
 | Q8_0 same, tiled GEMM (cuBLAS forced off) | **pass**: identical metrics |
 | Q8_0 model-scale kernel vs scalar (K=896, N=4864/151936, M=1/2) | **pass** |
@@ -22,9 +22,9 @@ Artifacts: `/root/results` on the instance and a local copy at
 | Q8_0 501-token prefill + 8 decode steps | **pass**: top1 8/8, maxAbs `6.6e-5`, cosine `1.0` |
 | Qwen2.5 Q6_K full model, 8 steps | **pass**: top1 8/8, maxAbs `4.2e-5`, cosine `1.0` |
 | Qwen2.5 Q5_0 full model, 8 steps | **pass**: top1 8/8, maxAbs `6.4e-5`, cosine `1.0` |
+| Qwen2.5 Q4_K_M mixed, 32 steps | **pass**: top1 32/32, maxAbs `9.0e-5`, cosine `1.0` |
 | Llama-3.2-1B Q8_0, 128k vocab, 8 steps | **pass**: top1 8/8, maxAbs `2.9e-5`, cosine `1.0` |
 | Qwen2.5 F16 full model vs CPU, 4 steps | **pass**: maxAbs `1.7e-4`, cosine `1.0` |
-| Q4_K_M (mixed Q5_0/Q8_0/Q4_K/Q6_K) vs exact CPU, 8 steps | top1 8/8 but maxAbs `0.48` - follow-up |
 | Q5_0 gather/matmul at model scale | **pass** vs scalar |
 | OpenCL path on this NVIDIA host | not testable: ILGPU selected the CPU fallback |
 
@@ -105,15 +105,14 @@ instead. No product default changes are proposed here.
 
 ## Q4_K_M note
 
-The Q4_K_M file is mixed: mostly Q5_0 block tensors, Q8_0 V projections,
-Q4_K/Q6_K FFN-down tensors, F32 norms/biases. Against the exact CPU reference it
-keeps the same top-1 for all 8 steps but shows a `0.48` max logit error. The
-Q8_0, Q5_0, Q4_K and Q6_K model-scale kernels each match their scalar oracles,
-and the pure Q5_0, Q6_K and Q8_0 checkpoints match at `6.4e-5`, `4.2e-5` and
-`7.9e-5`. GPU output is also distinct from the CPU wide path (maxAbs `0.56`),
-so this is a mixed-model integration question, not simply the wide repack.
-Follow-up: compare per-dtype host routing for Q5_0/Q4_K/Q6_K and the
-row-padded K-quant path.
+The Q4_K_M file is mixed: mostly Q5_0 block tensors, Q8_0 V projections and
+output head, Q4_K/Q6_K FFN-down tensors, F32 norms/biases. Against a fully exact
+CPU reference (all wide repacks disabled) it matches at `9.0e-5`, top1 32/32.
+
+An earlier `0.48` reading was a stale reference: that CPU run predated disabling
+the Q4_K/Q6_K/generic-wide repacks, so only Q8_0 was exact. Regenerating the
+reference with every wide repack disabled removed the difference. There is no
+mixed-quant kernel bug.
 
 ---
 
