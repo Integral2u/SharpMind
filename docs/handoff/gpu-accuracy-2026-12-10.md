@@ -21,6 +21,8 @@ Artifacts: `/root/results` on the instance and a local copy at
 | Q5_0 model-scale kernel vs scalar (K=896, N=4864/151936) | **pass** |
 | Q8_0 501-token prefill + 8 decode steps | **pass**: top1 8/8, maxAbs `6.6e-5`, cosine `1.0` |
 | Qwen2.5 Q6_K full model, 8 steps | **pass**: top1 8/8, maxAbs `4.2e-5`, cosine `1.0` |
+| Qwen2.5 Q5_0 full model, 8 steps | **pass**: top1 8/8, maxAbs `6.4e-5`, cosine `1.0` |
+| Llama-3.2-1B Q8_0, 128k vocab, 8 steps | **pass**: top1 8/8, maxAbs `2.9e-5`, cosine `1.0` |
 | Qwen2.5 F16 full model vs CPU, 4 steps | **pass**: maxAbs `1.7e-4`, cosine `1.0` |
 | Q4_K_M (mixed Q5_0/Q8_0/Q4_K/Q6_K) vs exact CPU, 8 steps | top1 8/8 but maxAbs `0.48` - follow-up |
 | Q5_0 gather/matmul at model scale | **pass** vs scalar |
@@ -107,10 +109,11 @@ The Q4_K_M file is mixed: mostly Q5_0 block tensors, Q8_0 V projections,
 Q4_K/Q6_K FFN-down tensors, F32 norms/biases. Against the exact CPU reference it
 keeps the same top-1 for all 8 steps but shows a `0.48` max logit error. The
 Q8_0, Q5_0, Q4_K and Q6_K model-scale kernels each match their scalar oracles,
-and the pure Q6_K checkpoint matches at `4.2e-5`. The remaining difference is in
-the mixed K-quant integration (row-padded K-quant or a per-dtype host-routed
-path), not in the individual kernels. This is a follow-up, not part of the Q8
-result.
+and the pure Q5_0, Q6_K and Q8_0 checkpoints match at `6.4e-5`, `4.2e-5` and
+`7.9e-5`. GPU output is also distinct from the CPU wide path (maxAbs `0.56`),
+so this is a mixed-model integration question, not simply the wide repack.
+Follow-up: compare per-dtype host routing for Q5_0/Q4_K/Q6_K and the
+row-padded K-quant path.
 
 ---
 

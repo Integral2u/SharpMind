@@ -39,6 +39,8 @@ static int Dtypes(string[] args)
 {
     if (args.Length < 2) return Usage();
     var meta = GgufLoader.LoadMeta(Path.GetFullPath(args[1]));
+    foreach (var tensor in meta.Tensors.Where(t => t.Name.Contains("token_embd") || t.Name.Contains("output")))
+        Console.WriteLine($"io {tensor.Dtype,-6} {tensor.Name} [{string.Join(",", tensor.Shape)}]");
     foreach (var group in meta.Tensors.GroupBy(t => t.Dtype).OrderBy(g => g.Key))
     {
         Console.WriteLine($"{group.Key,-6} {group.Count(),4} tensors");
