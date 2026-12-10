@@ -8,6 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **GPU accuracy harness and model-scale kernel tests** - `tools/GpuAccuracy`
+  compares CPU and GPU logits on real GGUFs in separate processes, with
+  `device`, `dtypes`, `cpu` and `gpu` modes, binary logits and JSON reports;
+  `GpuDevice` gains `SHARPMIND_GPU_NO_CUBLAS` (force the tiled GEMM) and
+  `SHARPMIND_GPU_BACKEND` (force OpenCL) diagnostics. On a CUDA A16,
+  Qwen2.5-0.5B Q8_0/Q5_0/Q6_K/Q4_K_M and Llama-3.2-1B Q8_0 matched the exact CPU
+  kernels (top-1 identical, max logit difference around `1e-4`) with cuBLAS and
+  the tiled GEMM; model-scale Q8_0/Q5_0/K-quant tests cover K=896 and N up to
+  151936. The CPU wide repacks remain the faster approximate path.
+
 - **Host-supplied tool secrets** - `[ToolSecret("vault.key")]` on a tool's
   `string`/`string?` parameter hides it from the model schema and resolves it at
   call time through `IAgentBuilder.ToolSecretResolver`. No resolver means the

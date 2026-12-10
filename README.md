@@ -19,7 +19,7 @@
 
 ## What is SharpMind?
 
-SharpMind is an end-to-end LLM stack written entirely in C#, with no dependency on llama.cpp, PyTorch, or any native runtime for its core path. It loads GGUF models, runs quantized CPU inference with modern decoding acceleration (speculative + Medusa-style drafting), and — unusually for a C# inference engine — also includes its own autograd engine so you can fine-tune (LoRA) and distill models in the same process that serves them. LoRA fine-tuning can optionally run on an NVIDIA GPU via a separate accelerator plugin (see [GPU-accelerated training](#gpu-accelerated-training)).
+SharpMind is an end-to-end LLM stack written entirely in C#, with no dependency on llama.cpp, PyTorch, or any native runtime for its core path. It loads GGUF models, runs quantized CPU inference with modern decoding acceleration (speculative + Medusa-style drafting), and — unusually for a C# inference engine — also includes its own autograd engine so you can fine-tune (LoRA) and distill models in the same process that serves them. Inference and LoRA fine-tuning can optionally run on an ILGPU accelerator (CUDA with cuBLAS, or OpenCL) via a separate plugin (see [GPU acceleration](#gpu-acceleration-inference-and-training)).
 
 It ships as a set of composable libraries plus **SharpMind Studio**, the desktop and web front end intended to replace the terminal client (`SharpMind.CUI`). The CUI remains available for terminal-only workflows.
 
@@ -36,7 +36,7 @@ Watch the SharpMind Studio playlist on [YouTube](https://www.youtube.com/playlis
 
 ## Why SharpMind
 
-- **No native runtime required.** Tensor math, quantization kernels, and the training loop are all managed C#. Inference runs entirely on the CPU; GPU acceleration (via ILGPU/cuBLAS) is opt-in, training-only, and lives in its own assembly loaded as a plugin — the CPU path never needs it.
+- **No native runtime required.** Tensor math, quantization kernels, and the training loop are all managed C#. Inference defaults to the CPU; an optional ILGPU accelerator (CUDA + cuBLAS or OpenCL) can run prefill and decode, and the same plugin accelerates LoRA training. The CPU path never needs it.
 - **Runs models bigger than your RAM.** A disk-streaming load mode pages transformer layers in and out during the forward pass instead of holding the whole model resident (details below).
 - **Modern decoding, not just greedy/top-p.** Both classic speculative decoding and Medusa-style multi-head speculative decoding are implemented from scratch, with careful KV-cache rollback on rejection.
 - **A genuinely pluggable kernel system.** Hardware-specific kernel variants (scalar/SSE/AVX2/FMA, plus Arm64 NEON for Q4_K, Q6_K and Q8_0) are wired up at runtime through a small internal dispatch layer [JigSawDotNet](https://github.com/Integral2u/JigSawDotNet) rather than hand-written `if`/`switch` ladders - adding a new backend means adding an assembly, not editing the core.
@@ -216,6 +216,7 @@ _* LFM3-1.7B was added in 1.1.1.0 as a single-run text smoke check. The tri-hybr
 | Text chat | Yes | LFM3 text backbone loads and a templated smoke run is coherent. |
 | Image input / VL | Yes (LFM3-VL) | The vision `mmproj` supplies the encoder and the 2x2 merge projector. |
 | Audio input / ASR | Yes (LFM3-Audio, Nemotron, Parakeet, Qwen3-ASR) | LFM3-Audio and Qwen3-ASR use their `mmproj` encoder; `asr`/`parakeet` GGUFs run through `ConformerAsrRuntime` (FastConformer + RNNT/TDT/CTC) with no projector. Nemotron streams cache-aware; Parakeet is offline full-attention; Qwen3-ASR is an audio-LLM decoder with 30 languages. |
+| Voice activity detection | Yes (Silero v6.2) | One speech probability per 32 ms frame; batch trim/split/no-speech and streaming silence gating, on by default. |
 | Speech output / TTS | Yes | ZONOS3-Mini at 44.1 kHz through the ZAC codec, and LFM3-Audio at 24 kHz through LiquidCodec, both from the model's `mmproj`. |
 
 ### Speech models
@@ -526,7 +527,7 @@ Like generator builders, a custom `IKVCacheBuilder` is discovered by reflection 
 
 ### Quantization
 
-Full GGUF-style quant coverage - Q2_K through Q8_0/Q8_1/Q8_K, plus the classic block types (Q4_0/Q4_1/Q5_0/Q5_1) and several 1-bit/ternary formats (IQ1_S, IQ1_M, TQ1_0, TQ2_0) - each with scalar, SSE, AVX2, and FMA kernel variants. On Arm64 a `HardwareTier.Arm64` tier is detected (AdvSimd); Q4_K, Q6_K and Q8_0 have NEON vec-dot and matmul kernels, and every other quant key still resolves to its scalar target until its NEON kernel lands. (No GPU variants - inference is CPU-only; see [GPU-accelerated training](#gpu-accelerated-training) for where the GPU is used.)
+Full GGUF-style quant coverage - Q2_K through Q8_0/Q8_1/Q8_K, plus the classic block types (Q4_0/Q4_1/Q5_0/Q5_1) and several 1-bit/ternary formats (IQ1_S, IQ1_M, TQ1_0, TQ2_0) - each with scalar, SSE, AVX2, and FMA kernel variants. On Arm64 a `HardwareTier.Arm64` tier is detected (AdvSimd); Q4_K, Q6_K and Q8_0 have NEON vec-dot and matmul kernels, and every other quant key still resolves to its scalar target until its NEON kernel lands. GPU inference adds on-device dequant matmul/gather kernels for Q8_0, the classic block types, Q2_K..Q6_K, MXFP4 and the IQ families; a dtype with no device kernel (notably Q8_K) is host-routed per tensor instead of refusing the model. See [GPU acceleration](#gpu-acceleration-inference-and-training).
 
 ---
 
@@ -545,7 +546,7 @@ public abstract unsafe float VecDotQ4K(float* input, byte* rawWeights, int col, 
 
 At startup, a `MappingBuilder` inspects the detected `HardwareTier` (or an explicit override) and the active `SharpMindConfig` (activation, attention, gating, quantization scheme, etc.) and produces a `Dictionary<string,string>` mapping each operation key to the variant name it should use — `"q4k_fma"`, `"q4k_avx2"`, and so on. `Assembler.CreateInstance<QuantizationOps>(mapping)` then builds a concrete implementation of the abstract class at runtime, resolving every abstract method straight to its chosen static kernel. The result is cached by a hash of the mapping, so a given hardware/config combination only pays the assembly cost once.
 
-The part that makes this genuinely extensible rather than just "reflection instead of a switch": **other assemblies can contribute additional variants for an existing key without the core project referencing them.** An assembly declares its own `[PuzzleCornerPiece]` entries against an existing key (`KeyVecDotQ4_0`, `KeyQuantizedMatMulQ4K`, …) pointing at its own kernels; JigSaw discovers these via assembly scanning at startup, so loading that assembly into the process is enough for its variants to become selectable, with no compile-time dependency from `SharpMind.Core` on the contributing project at all. Adding a future Metal, Vulkan, or SIMD-width-specific inference backend is the same pattern: a new assembly, new `[PuzzleCornerPiece]` entries, zero changes to existing call sites. (`SharpMind.GPU` does not currently use this mechanism — it contributes a training engine through a separate plugin interface instead; see [GPU-accelerated training](#gpu-accelerated-training).)
+The part that makes this genuinely extensible rather than just "reflection instead of a switch": **other assemblies can contribute additional variants for an existing key without the core project referencing them.** An assembly declares its own `[PuzzleCornerPiece]` entries against an existing key (`KeyVecDotQ4_0`, `KeyQuantizedMatMulQ4K`, …) pointing at its own kernels; JigSaw discovers these via assembly scanning at startup, so loading that assembly into the process is enough for its variants to become selectable, with no compile-time dependency from `SharpMind.Core` on the contributing project at all. Adding a future Metal, Vulkan, or SIMD-width-specific inference backend is the same pattern: a new assembly, new `[PuzzleCornerPiece]` entries, zero changes to existing call sites. (`SharpMind.GPU` does not currently use this mechanism - it contributes inference and training engines through separate plugin interfaces instead; see [GPU acceleration](#gpu-acceleration-inference-and-training).)
 
 ---
 
@@ -562,9 +563,23 @@ This half of SharpMind is functional today but earlier in its lifecycle than inf
 
 Expect the training API surface (config records, trainer entry points) to change as this matures.
 
-### GPU-accelerated training
+### GPU acceleration (inference and training)
 
-`SharpMind.GPU` is an optional GPU accelerator for LoRA fine-tuning and first-turn inference prefill. It's loaded as a plugin (dropped in the CUI's `Plugins/ilgpu/` folder, discovered at runtime via `AcceleratorLoader`), so the CPU-only main line never references it at compile time. Weights and activations stay device-resident for the whole training step (a bump-allocated arena, reset once per step), and matmuls run through cuBLAS on CUDA hardware, falling back to a tiled ILGPU kernel on OpenCL. A training job (`.smmt`) opts in with an `Accelerator: ilgpu` setting (the pre-1.0.5 name `cuda` still resolves as a legacy alias); if the named plugin isn't found the run fails with an explicit error, and if a suitable device isn't available the CUI asks the user how to proceed (CPU or another plugin that can) rather than silently falling back.
+`SharpMind.GPU` is an optional ILGPU accelerator for inference and LoRA fine-tuning. It is loaded as a plugin (dropped in the CUI's `Plugins/ilgpu/` folder, discovered at runtime via `AcceleratorLoader`), so the CPU-only main line never references it at compile time. CUDA hardware uses cuBLAS; when cuBLAS is unavailable the engine falls back to the tiled ILGPU GEMM, and OpenCL devices are supported through the same ILGPU path.
+
+#### Inference
+
+`GpuInferenceEngine` implements `IInferenceEngine`: prefill, continued prefill and single-token decode all run against a device KV cache, and the engine reports which backend it actually opened. It supports RoPE or NoPE models with RMSNorm/LayerNorm and a gated SwiGLU or dense GELU FFN. MoE, per-head Q/K RMS norm (Qwen3), Gemma post-norms and similar architecture limits are refused with an explicit message rather than silently falling back. Quant dtypes with a device dequant kernel (Q8_0, the classic block types, Q2_K..Q6_K, MXFP4 and the IQ families) stay on the device; a dtype without one (notably Q8_K) is host-routed per tensor.
+
+Accuracy is validated against the exact CPU kernels, not the production wide repacks: on a Vultr A16 (CUDA 13.0, cuBLAS 13.10), Qwen2.5-0.5B Q8_0/Q5_0/Q6_K/Q4_K_M and Llama-3.2-1B Q8_0 (128k and 152k vocab) matched top-1 exactly, with max logit differences around `1e-4`, using both cuBLAS and the tiled GEMM. The report and repro are in [docs/handoff/gpu-accuracy-2026-12-10.md](docs/handoff/gpu-accuracy-2026-12-10.md).
+
+The production CPU wide repacks (`Q8_0WideWeights` and friends) quantize activations to int8 and are intentionally approximate; the GPU matches the exact CPU kernel, so CPU and GPU text can diverge after enough tokens. The wide repacks remain enabled by default because they are faster on CPU, and a host normally uses one backend or the other rather than mixing them for the same stream.
+
+GPU is not automatically faster. On the 4-core Ryzen 3 2200U APU, the CPU is 16-25x faster for small models, the Vega OpenCL path has a known large-vocabulary zero-logit issue, and Qwen3 is refused for its per-head QK norms. CUDA is the validated backend; the A16 run above establishes correctness, not a speed win.
+
+#### Training
+
+`GpuBackpropEngine` is the training counterpart. Weights and activations stay device-resident for the whole training step (a bump-allocated arena, reset once per step). A training job (`.smmt`) opts in with an `Accelerator: ilgpu` setting (the pre-1.0.5 name `cuda` still resolves as a legacy alias); if the named plugin isn't found the run fails with an explicit error, and if a suitable device isn't available the CUI asks the user how to proceed (CPU or another plugin that can) rather than silently falling back.
 
 Current scope (`GpuBackpropEngine`, "M1"): RMSNorm-only models with RoPE or no positional encoding, a gated FFN, and LoRA adapters of rank ≥ 2 as the only trainable parameters — LayerNorm, MoE, dense (ungated) FFN, and quantization-aware training all fall back to the CPU engine (`BackpropEngine`), which supports the full training surface. Measured on a GTX 1060 with cuBLAS 12.8 at SmolLM2-135M scale, LoRA rank 8, sequence length 256: roughly 1,150 tok/s at batch 2.
 
@@ -814,7 +829,7 @@ print(response.choices[0].message.content)
 - **Agent framework** (`SharpMind.Inference.Agent`) — tool-calling with a three-state permission model (`Never` / `Ask` / `Always`), tool categories, and auto-named sub-agents (temperature → a "Greek tier" naming scheme, e.g. `Athena-Alpha` at low temperature, `Prometheus-Epsilon` at high).
 - **Chat layer** (`SharpMind.Inference.Chat`) — pluggable prompt formatters (ChatML, a small Jinja-template evaluator, a simple formatter), pinned-message-aware context compaction (summarizing or truncating), and a `ChatArtifact` concept for attaching text/image/code/JSON blocks to a response.
 - **`SharpMind.CUI`** — a full terminal chat client: model browser, session manager, settings, file picker, plugin loading, and a permission gate UI, shown above.
-- **`SharpMind.GPU`** — optional NVIDIA accelerator for LoRA training (ILGPU + cuBLAS), loaded as a plugin — see [GPU-accelerated training](#gpu-accelerated-training). Inference has no GPU path; it's CPU-only.
+- **`SharpMind.GPU`** — optional ILGPU accelerator for inference prefill/decode and LoRA training (CUDA + cuBLAS, or OpenCL), loaded as a plugin — see [GPU acceleration](#gpu-acceleration-inference-and-training).
 - **`SharpMind.Extensions.AI`** — `IChatClient` adapter for the `Microsoft.Extensions.AI` ecosystem. Wraps any SharpMind `IChatSession` into a standard `IChatClient`, routes MEAI tools through SharpMind's agent loop, and maps chat types bidirectionally — see [IChatClient integration](#ichatclient-integration-microsoftextensionsai).
 - **`SharpMind.Extensions.Tools`** — optional common tools (grep, git, datetime) packaged as a plugin DLL. Auto-discovered from the CUI's `plugins/` folder at runtime — no compile-time dependency required. The CUI build copies it there automatically.
 - **`SharpMind.Server`** — OpenAI-compatible HTTP server. Serves `/v1/chat/completions` (streaming and non-streaming), `/v1/models`, and related endpoints. Models load lazily, cache with ref-counting, and stay resident until explicitly unloaded. Ships as a class library (`SharpMind.Server`) and a CLI executable (`SharpMind.Server.CLI`) with an interactive REPL, permission gating (`--no-files`, `--no-network`), and multi-model management.
@@ -831,7 +846,7 @@ SharpMind.Training      Autograd, optimizers, LoRA
 SharpMind.Tokenization  BPE tokenizer, vocab, serialization
 SharpMind.Data          Data sources, cleaning pipeline, batching
 SharpMind.Data.Parquet  Parquet data source
-SharpMind.GPU           Optional NVIDIA accelerator plugin for LoRA training (ILGPU/cuBLAS)
+SharpMind.GPU           Optional ILGPU accelerator plugin for inference and LoRA training (CUDA/cuBLAS, OpenCL)
 SharpMind.CUI           Terminal chat application
 SharpMind.Extensions.AI Microsoft.Extensions.AI IChatClient adapter
 SharpMind.Extensions.Tools Optional common tools (grep, git, datetime) — plugin DLL
