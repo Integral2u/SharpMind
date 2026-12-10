@@ -100,6 +100,157 @@ public sealed class GpuQuantMatmulTests
         GpuTestDevice.AssertClose(want, got, 1e-5, "EmbedGatherQ8_0 vs block decode");
     }
 
+    /// <summary>
+    /// The real-model shapes: a decode row through a Q8_0 LM head (and a two-row
+    /// prefill) with N far larger than the small unit-test matrices. A tiling or
+    /// row-stride bug that only appears at model scale fails here even though the
+    /// 96-wide theory passes.
+    /// </summary>
+    [Theory]
+    [InlineData(1, 896, 4864)]
+    [InlineData(2, 896, 4864)]
+    [InlineData(1, 896, 151936)]
+    public void Q8_0Matmul_ModelScale_AgreesWithVecDotScalar(int M, int K, int N)
+    {
+        var rnd = new Random(1000 + N + M);
+        var w = new float[N * K];
+        for (int i = 0; i < w.Length; i++) w[i] = (float)(rnd.NextDouble() * 2 - 1) * 0.05f;
+        byte[] raw = TensorQuantizer.Quantize(w, [N, K], QuantDType.Q8_0);
+
+        var x = new float[M * K];
+        for (int i = 0; i < x.Length; i++) x[i] = (float)(rnd.NextDouble() * 2 - 1) * 0.5f;
+
+        var want = new float[M * N];
+        unsafe
+        {
+            fixed (float* px = x)
+            fixed (byte* praw = raw)
+                for (int i = 0; i < M; i++)
+                    for (int o = 0; o < N; o++)
+                        want[i * N + o] = QuantizationKernels.VecDotQ8_0_Scalar(px + i * K, praw, o, K);
+        }
+
+        using var xb = new DeviceBuffer(Dev, M, K);
+        using var yb = new DeviceBuffer(Dev, M, N);
+        using var wb = new DeviceByteBuffer(Dev.Accelerator, raw);
+        xb.Tensor.Upload(x);
+        Dev.Kernels.Q8_0Matmul(yb.Tensor, xb.Tensor, wb, K, N);
+        var got = yb.Tensor.ToArray();
+
+        GpuTestDevice.AssertClose(want, got, 1e-5, $"Q8_0Matmul model-scale M={M} K={K} N={N}");
+    }
+
+    /// <summary>
+    /// The mixed Q4_K_M file is mostly Q5_0 block linears; check that path at the
+    /// model's K/N as well, not just the 128/96 theory shape.
+    /// </summary>
+    [Theory]
+    [InlineData(1, 896, 4864)]
+    [InlineData(1, 896, 151936)]
+    public void Q5_0Matmul_ModelScale_AgreesWithVecDotScalar(int M, int K, int N)
+    {
+        var rnd = new Random(2000 + N + M);
+        var w = new float[N * K];
+        for (int i = 0; i < w.Length; i++) w[i] = (float)(rnd.NextDouble() * 2 - 1) * 0.05f;
+        byte[] raw = QuantizeMatrix(w, N, K, QuantDType.Q5_0);
+
+        var x = new float[M * K];
+        for (int i = 0; i < x.Length; i++) x[i] = (float)(rnd.NextDouble() * 2 - 1) * 0.5f;
+
+        var want = new float[M * N];
+        unsafe
+        {
+            fixed (float* px = x)
+            fixed (byte* praw = raw)
+                for (int i = 0; i < M; i++)
+                    for (int o = 0; o < N; o++)
+                        want[i * N + o] = QuantizationKernels.VecDotQ5_0_Scalar(px + i * K, praw, o, K);
+        }
+
+        using var xb = new DeviceBuffer(Dev, M, K);
+        using var yb = new DeviceBuffer(Dev, M, N);
+        using var wb = new DeviceByteBuffer(Dev.Accelerator, raw);
+        xb.Tensor.Upload(x);
+        Dev.Kernels.DequantMatmul(yb.Tensor, xb.Tensor, wb, K, N, QuantDType.Q5_0);
+        var got = yb.Tensor.ToArray();
+
+        GpuTestDevice.AssertClose(want, got, 1e-5, $"Q5_0Matmul model-scale M={M} K={K} N={N}");
+    }
+
+    /// <summary>
+    /// Q4_K_M's FFN-down tensors are Q4_K/Q6_K with K=4864 (a whole number of
+    /// 256-value super-blocks), N=896. The existing K theory uses K=512/N=96.
+    /// </summary>
+    [Theory]
+    [InlineData(QuantDType.Q4_K)]
+    [InlineData(QuantDType.Q6_K)]
+    public void KQuantMatmul_ModelScale_AgreesWithVecDotScalar(QuantDType q)
+    {
+        int M = 1, K = 4864, N = 896;
+        var rnd = new Random(3000 + (int)q);
+        var w = new float[N * K];
+        for (int i = 0; i < w.Length; i++) w[i] = (float)(rnd.NextDouble() * 2 - 1) * 0.05f;
+        byte[] raw = TensorQuantizer.Quantize(w, [N, K], q);
+
+        var x = new float[M * K];
+        for (int i = 0; i < x.Length; i++) x[i] = (float)(rnd.NextDouble() * 2 - 1) * 0.5f;
+
+        var want = new float[M * N];
+        unsafe
+        {
+            fixed (float* px = x)
+            fixed (byte* praw = raw)
+                for (int i = 0; i < M; i++)
+                    for (int o = 0; o < N; o++)
+                        want[i * N + o] = VecDotForK(px + i * K, praw, o, K, q);
+        }
+
+        using var xb = new DeviceBuffer(Dev, M, K);
+        using var yb = new DeviceBuffer(Dev, M, N);
+        using var wb = new DeviceByteBuffer(Dev.Accelerator, raw);
+        xb.Tensor.Upload(x);
+        Dev.Kernels.DequantMatmul(yb.Tensor, xb.Tensor, wb, K, N, q);
+        var got = yb.Tensor.ToArray();
+
+        GpuTestDevice.AssertClose(want, got, 2e-5, $"{q} model-scale K={K} N={N}");
+    }
+
+    /// <summary>
+    /// The Q4_K_M embedding is Q5_0 with V=151936, K=896. The gather kernel's row
+    /// addressing at that V is what a large-vocabulary model exercises first.
+    /// </summary>
+    [Fact]
+    public void Q5_0Gather_ModelScale_MatchesCpuBlockDecode()
+    {
+        int V = 151936, K = 896;
+        int blocksPerRow = K / QK;
+        int blockBytes = BlockBytesOf(QuantDType.Q5_0);
+        var raw = new byte[(long)V * blocksPerRow * blockBytes + 64];
+
+        int[] ids = [3, 40, 1000, 151935];
+        int M = ids.Length;
+        var rnd = new Random(4001);
+        var source = new float[M * K];
+        for (int i = 0; i < source.Length; i++) source[i] = (float)(rnd.NextDouble() * 2 - 1) * 0.05f;
+        for (int i = 0; i < M; i++)
+            for (int b = 0; b < blocksPerRow; b++)
+                EncodeBlock(raw, (ids[i] * blocksPerRow + b) * blockBytes,
+                    source.AsSpan(i * K + b * QK, QK), QuantDType.Q5_0);
+
+        var want = new float[M * K];
+        for (int i = 0; i < M; i++)
+            for (int d = 0; d < K; d++)
+                want[i * K + d] = CpuDecodeCell(QuantDType.Q5_0, raw, ids[i], d, K);
+
+        using var xb = new DeviceBuffer(Dev, M, K);
+        using var tb = new DeviceByteBuffer(Dev.Accelerator, raw);
+        using var idsDev = Dev.UploadInts(ids);
+        Dev.Kernels.DequantGather(xb.Tensor, tb, idsDev.View, K, QuantDType.Q5_0);
+        var got = xb.Tensor.ToArray();
+
+        GpuTestDevice.AssertClose(want, got, 1e-5, "Q5_0 gather model-scale");
+    }
+
     [Fact]
     public void Q8_0Matmul_ShapeMismatch_IsRejected()
     {
