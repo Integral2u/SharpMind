@@ -51,6 +51,8 @@ public class GgufTypeMapTests
         (35, QuantDType.TQ2_0),
         (39, QuantDType.MXFP4),
         (41, QuantDType.Q1_0),
+        (42, QuantDType.Q2_0),
+        (143, QuantDType.PTQ1_0),
     }.Select(p => new object[] { p.Item1, p.Item2 });
 
     /// <summary>Real <c>ggml_type</c> ids SharpMind intentionally does not implement — these must not silently mis-decode.</summary>
@@ -65,12 +67,13 @@ public class GgufTypeMapTests
         37, // IQ4_NL_4_8
         38, // IQ4_NL_8_8
         40, // NVFP4
+        43, // F8_E4M3
     }.Select(id => new object[] { id });
 
     /// <summary>Ids GGML has never assigned — treat as unknown, not as a supported type.</summary>
     public static IEnumerable<object[]> UnknownIds() => new uint[]
     {
-        4, 5, 42, 1000, uint.MaxValue,
+        4, 5, 1000, uint.MaxValue,
     }.Select(id => new object[] { id });
 
     [Theory]

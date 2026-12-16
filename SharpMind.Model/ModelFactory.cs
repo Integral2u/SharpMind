@@ -95,6 +95,10 @@ public static class ModelFactory
         ArgumentNullException.ThrowIfNull(modelConfig);
         ArgumentNullException.ThrowIfNull(sharpConfig);
         modelConfig.Validate();
+        if (modelConfig.IsLooped && loadMode != LoadMode.Full)
+            throw new NotSupportedException(
+                "Streaming weight loading is not supported for looped models (num_loops > 1); " +
+                "load the model in Full mode.");
 
         // The file's tensor directory decides MoE, not the arch preset.
         sharpConfig = sharpConfig with { Ffn = ResolveFfnKind(modelConfig, sharpConfig.Ffn) };
@@ -479,6 +483,10 @@ public static class ModelFactory
     {
         ArgumentNullException.ThrowIfNull(weights);
         ArgumentNullException.ThrowIfNull(sharpConfig);
+        if (weights.Config.IsLooped)
+            throw new NotSupportedException(
+                "Training a looped model (num_loops > 1) is not supported; the shared weights would " +
+                "need gradients accumulated across every loop. Load it for inference instead.");
 
         var fullMapping = sharpConfig.ToJigSawMapping();
         var acts = ActivationFactory.Create(sharpConfig, fullMapping);

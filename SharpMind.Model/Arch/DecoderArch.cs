@@ -46,8 +46,15 @@ public sealed class DecoderArch : IArchitecture
             throw new ArgumentException("DecoderArch requires at least one block.", nameof(blocks));
     }
 
-    public int NumLayers => _blocks.Length;
+    public int NumLayers => _blocks.Length * Math.Max(1, _config?.NumLoops ?? 1);
     public TransformerBlock[] Blocks => _blocks;
+
+    /// <summary>
+    /// Shared final norm applied at loop boundaries of a looped model when
+    /// <see cref="ModelConfig.SkipLoopFinalNorm"/> is false. Transformer wires
+    /// its final norm here; the final loop's norm remains the usual end pass.
+    /// </summary>
+    public NormLayer? LoopNorm { get; set; }
 
     /// <summary>Optional callback invoked before each block during Forward.
     /// Used by streaming load mode to ensure the next layer's weights are
@@ -138,31 +145,62 @@ public sealed class DecoderArch : IArchitecture
     public Tensor<float> Forward(Tensor<float> hiddenStates, IKVCache[] caches, int positionOffset = 0, SharpMind.Core.Memory.IWorkspace? workspace = null, Tensor<float>? perLayerInputs = null)
     {
         ThrowIfDisposed();
-        
+
+        int physCount = _blocks.Length;
+        int loops = Math.Max(1, _config?.NumLoops ?? 1);
+        int logicalCount = physCount * loops;
+        if (loops > 1 && caches is { Length: > 0 } && caches.Length < logicalCount)
+            throw new ArgumentException(
+                $"Looped model needs {logicalCount} KV cache slots ({physCount} layers x {loops} loops); got {caches.Length}.",
+                nameof(caches));
+
         var current = hiddenStates;
-        
-        for (int i = 0; i < _blocks.Length; i++)
+
+        for (int il = 0; il < logicalCount; il++)
         {
-            if (SkipLayers?.Contains(i) == true) continue;
+            int phys = loops > 1 ? il % physCount : il;
 
-            BeforeBlock?.Invoke(i);
+            if (SkipLayers?.Contains(il) != true)
+            {
+                BeforeBlock?.Invoke(il);
 
-            int layerWindow = _config?.WindowSizeForLayer(i)
-                ?? (_slidingWindowSize > 0 ? _slidingWindowSize : 0);
-            // KV-sharing layers (gemma4) read another layer's cache instead of
-            // their own; the source layer keeps the same attention geometry, so
-            // the head dims line up.
-            IKVCache? layerCache = null;
-            if (caches is { Length: > 0 } && i < caches.Length)
-                layerCache = caches[_config is not null ? _config.KvSourceLayer(i) : i];
-            var next = _blocks[i].Forward(current, layerCache, positionOffset, causal: true, workspace: workspace, windowSize: layerWindow, perLayerInputs: perLayerInputs);
-            
-            if (i > 0 && !ReferenceEquals(current, hiddenStates))
-                current.Dispose();
-            
-            current = next;
+                int layerWindow = _config?.WindowSizeForLayer(phys)
+                    ?? (_slidingWindowSize > 0 ? _slidingWindowSize : 0);
+                // KV-sharing layers (gemma4) read another layer's cache instead of
+                // their own; the source layer keeps the same attention geometry, so
+                // the head dims line up. In a looped model a shared source maps to
+                // the same loop's logical slot.
+                IKVCache? layerCache = null;
+                if (caches is { Length: > 0 })
+                {
+                    int cacheIndex = il;
+                    if (_config is not null && _config.HasSharedKv)
+                    {
+                        int sourcePhys = _config.KvSourceLayer(phys);
+                        cacheIndex = (il / physCount) * physCount + sourcePhys;
+                    }
+                    if ((uint)cacheIndex < (uint)caches.Length)
+                        layerCache = caches[cacheIndex];
+                }
+                var next = _blocks[phys].Forward(current, layerCache, positionOffset, causal: true, workspace: workspace, windowSize: layerWindow, perLayerInputs: perLayerInputs);
+
+                if (il > 0 && !ReferenceEquals(current, hiddenStates))
+                    current.Dispose();
+
+                current = next;
+            }
+
+            // Ouro / Nanbeige: apply the shared output norm after every loop
+            // except the final one, which Transformer's usual final norm covers.
+            if (loops > 1 && !(_config?.SkipLoopFinalNorm ?? false) &&
+                (il + 1) % physCount == 0 && il + 1 < logicalCount)
+            {
+                var loopNorm = LoopNorm
+                    ?? throw new InvalidOperationException("Looped decoder requires its final norm for loop-boundary normalization.");
+                loopNorm.ForwardInPlace(current);
+            }
         }
-        
+
         return current;
     }
 

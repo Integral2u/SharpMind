@@ -78,6 +78,8 @@ public sealed class Transformer : IDisposable
         _embedding = embedding;
         _arch = arch;
         _finalNorm = finalNorm;
+        if (arch is DecoderArch decoderArch)
+            decoderArch.LoopNorm = finalNorm;
         _qOps = qOps;
         _visionEncoder = visionEncoder;
         _audioEncoder = audioEncoder;

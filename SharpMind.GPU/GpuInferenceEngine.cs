@@ -425,6 +425,7 @@ public sealed class GpuInferenceEngine : IInferenceEngine
         string Why(string s) => $"GPU inference engine (M0) does not support {s}; use CPU inference, which does.";
 
         if (modelConfig.NumLayers <= 0) { reason = Why("a model without blocks"); return false; }
+        if (modelConfig.IsLooped) { reason = Why("looped models (num_loops > 1)"); return false; }
         if (modelConfig.PositionalEncoding is not (PositionalEncoding.RoPE or PositionalEncoding.NoPE)) { reason = Why($"positional encoding {modelConfig.PositionalEncoding}"); return false; }
         if (config.Ffn == FfnKind.MoE) { reason = Why("MoE"); return false; }
         if (config.Ffn == FfnKind.Dense)
@@ -473,6 +474,7 @@ public sealed class GpuInferenceEngine : IInferenceEngine
         var c = model.Config;
         static string Why(string s) => $"GPU inference engine (M0) does not support {s}; use CPU inference, which does.";
         if (c.PositionalEncoding is not (PositionalEncoding.RoPE or PositionalEncoding.NoPE)) throw new NotSupportedException(Why($"positional encoding {c.PositionalEncoding}"));
+        if (c.IsLooped) throw new NotSupportedException(Why("looped models (num_loops > 1)"));
         if (config.Ffn == FfnKind.MoE) throw new NotSupportedException(Why("MoE"));
         if (model.QuantAwareTrainingTarget is not null and not Core.Quantization.QuantDType.F32) throw new NotSupportedException(Why("a quantized model — dequantize first (LoadMode.Full)"));
         if (config.Ffn == FfnKind.Dense)

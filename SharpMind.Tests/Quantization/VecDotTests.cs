@@ -482,13 +482,14 @@ public class VecDotTests
         // Q5_0=6, Q5_1=7, Q8_0=8, Q8_1=9, Q2_K=10, Q3_K=11,
         // Q4_K=12, Q5_K=13, Q6_K=14, Q8_K=15, I8=16, I16=17, I32=18,
         // IQ1_S=19, IQ4_NL=20, IQ1_M=21, TQ1_0=22, TQ2_0=23, BF16=30
-        // Q1_0=41 pending C reference files
-        int[] dtypes = [0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21, 20, 23, 22, 30];
+        // Q1_0=41, Q2_0=42, PTQ1_0=143
+        int[] dtypes = [0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21, 20, 23, 22, 30, 41, 42, 143];
         string[] names = ["VecDotF32", "VecDotF16", "VecDotQ4_0", "VecDotQ4_1",
                           "VecDotQ5_0", "VecDotQ5_1", "VecDotQ8_0", "VecDotQ8_1",
                           "VecDotQ2K", "VecDotQ3K", "VecDotQ4K", "VecDotQ5K",
                           "VecDotQ6K", "VecDotQ8K", "VecDotI8", "VecDotI16", "VecDotI32",
-                          "VecDotIQ1_S", "VecDotIQ1_M", "VecDotIQ4_NL", "VecDotTQ2_0", "VecDotTQ1_0", "VecDotBF16"];
+                          "VecDotIQ1_S", "VecDotIQ1_M", "VecDotIQ4_NL", "VecDotTQ2_0", "VecDotTQ1_0", "VecDotBF16",
+                          "VecDotQ1_0", "VecDotQ2_0", "VecDotPTQ1_0"];
         for (int i = 0; i < dtypes.Length; i++)
             yield return new object[] { dtypes[i], names[i] };
     }
@@ -502,7 +503,9 @@ public class VecDotTests
         QuantDType.I16 => 1,
         QuantDType.I32 => 1,
         QuantDType.IQ4_NL => 32,
-        QuantDType.IQ1_S or QuantDType.IQ1_M or QuantDType.TQ1_0 or QuantDType.TQ2_0 or QuantDType.Q1_0 => 256,
+        QuantDType.IQ1_S or QuantDType.IQ1_M or QuantDType.TQ1_0 or QuantDType.TQ2_0 => 256,
+        QuantDType.Q1_0 or QuantDType.PTQ1_0 => 128,
+        QuantDType.Q2_0 => 64,
         _ => dtype >= QuantDType.Q2_K ? 256 : 32
     };
 
@@ -531,7 +534,9 @@ public class VecDotTests
         QuantDType.IQ1_M => 56,
         QuantDType.TQ2_0 => 66,
         QuantDType.TQ1_0 => 54,
-        QuantDType.Q1_0 => 34,
+        QuantDType.Q1_0 => 18,
+        QuantDType.Q2_0 => 18,
+        QuantDType.PTQ1_0 => 28,
         _ => throw new ArgumentOutOfRangeException(nameof(dtype), dtype, null)
     };
 
@@ -584,6 +589,9 @@ public class VecDotTests
                     QuantDType.IQ1_M => qOps.VecDotIQ1_M(pIn, pW, c, inFeatures),
                     QuantDType.TQ2_0 => qOps.VecDotTQ2_0(pIn, pW, c, inFeatures),
                     QuantDType.TQ1_0 => qOps.VecDotTQ1_0(pIn, pW, c, inFeatures),
+                    QuantDType.Q1_0 => qOps.VecDotQ1_0(pIn, pW, c, inFeatures),
+                    QuantDType.Q2_0 => qOps.VecDotQ2_0(pIn, pW, c, inFeatures),
+                    QuantDType.PTQ1_0 => qOps.VecDotPTQ1_0(pIn, pW, c, inFeatures),
                     _ => throw new InvalidOperationException()
                 };
 
@@ -596,12 +604,13 @@ public class VecDotTests
 
     public static IEnumerable<object[]> AllRefReadTypes()
     {
-        int[] dtypes = [0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21, 20, 23, 22, 30];
+        int[] dtypes = [0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21, 20, 23, 22, 30, 41, 42, 143];
         string[] names = ["ReadF32", "ReadF16", "ReadQ4_0", "ReadQ4_1",
                           "ReadQ5_0", "ReadQ5_1", "ReadQ8_0", "ReadQ8_1",
                           "ReadQ2K", "ReadQ3K", "ReadQ4K", "ReadQ5K",
                           "ReadQ6K", "ReadQ8K", "ReadI8", "ReadI16", "ReadI32",
-                          "ReadIQ1_S", "ReadIQ1_M", "ReadIQ4_NL", "ReadTQ2_0", "ReadTQ1_0", "ReadBF16"];
+                          "ReadIQ1_S", "ReadIQ1_M", "ReadIQ4_NL", "ReadTQ2_0", "ReadTQ1_0", "ReadBF16",
+                          "ReadQ1_0", "ReadQ2_0", "ReadPTQ1_0"];
         for (int i = 0; i < dtypes.Length; i++)
             yield return new object[] { dtypes[i], names[i] };
     }

@@ -8,6 +8,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Looped transformers (Ouro and Nanbeige)** - `ModelConfig.NumLoops` /
+  `SkipLoopFinalNorm` unroll the physical decoder stack across `{arch}.num_loops`
+  repetitions while sharing every physical block's weights and giving each
+  loop/layer pair its own KV-cache slot. Ouro's post-attention and post-FFN
+  sandwich norms map onto the existing post-norm blocks; both architectures
+  apply the shared final norm between loops, and Nanbeige's
+  `skip_loop_final_norm` suppresses the intermediate norm. All runtime cache
+  allocations (standard, batched, Medusa, server sessions and warm-up) size by
+  `NumLogicalLayers`. Verified against llama.cpp (patched Ouro build and
+  upstream Nanbeige support) on `Ouro-1.4B-Q4_K_M` (`ouro.num_loops=4`,
+  argmax identical, mean logit delta `0.11`) and
+  `Nanbeige4.2-3B-Q4_K_M` (`num_loops=2`, argmax identical, mean delta `0.17`,
+  expected Q4_K activation-quantization difference). Streaming weight loading,
+  GPU inference and training reject looped models with a clear message.
+
+- **Sub-1-bit and ternary quantization kernels** - Q1_0 now follows the
+  canonical 128-element sign block (`d[2]+qs[16]=18B`), and Q2_0 (`d[2]+qs[16]=18B`,
+  64 elements) and PTQ1_0 (`qs[24]+qh[2]+d[2]=28B`, 128 elements, group-128
+  ternary) are supported by the GGUF type map, loader, row-size accounting,
+  scalar decoders and AVX2/FMA vec-dot/matmul kernels. Fixed the IQ1_M, TQ1_0
+  and TQ2_0 block decoders to the canonical ggml layouts (IQ1_M's 8-byte scale
+  word and per-subblock scales/deltas, TQ1_0's wrapped base-3 digits, TQ2_0's
+  trailing scale); all 1-bit/ternary decoders now match `ggml_get_type_traits`
+  bit-for-bit and their AVX2/FMA kernels match decoded float dot products.
+  Verified end to end against llama.cpp on real Unsloth UD-IQ1_S/IQ1_M and
+  Qwen3.5-Q1_0 GGUFs; isolated `M=1` matmul improves ~7.8x (Q1_0), ~3.7x
+  (Q2_0), ~1.5x (IQ1_S/IQ1_M/TQ2_0/PTQ1_0) and ~1.3x (TQ1_0) over scalar.
+
 - **GPU accuracy harness and model-scale kernel tests** - `tools/GpuAccuracy`
   compares CPU and GPU logits on real GGUFs in separate processes, with
   `device`, `dtypes`, `cpu` and `gpu` modes, binary logits and JSON reports;

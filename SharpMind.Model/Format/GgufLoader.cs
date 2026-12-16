@@ -305,6 +305,22 @@ public sealed class GgufLoader(QuantizationOps qOps, string path, ModelConfig co
 
         numLayers = (int)meta.GetLong($"{arch}.block_count", numLayers);
 
+        // Looped transformers (Ouro, Nanbeige): block_count is the physical
+        // stack; the runtime repeats it num_loops times with shared weights and
+        // one KV slot per (loop, physical layer) pair.
+        bool loopedArch = arch.Equals("ouro", StringComparison.OrdinalIgnoreCase) ||
+                          arch.Equals("nanbeige", StringComparison.OrdinalIgnoreCase);
+        long rawNumLoops = meta.GetLong($"{arch}.num_loops", 1);
+        if (rawNumLoops < 1 || rawNumLoops > int.MaxValue)
+            throw new InvalidDataException($"'{arch}.num_loops' must be a positive 32-bit integer (was {rawNumLoops}).");
+        if (rawNumLoops > 1 && !loopedArch)
+            throw new NotSupportedException(
+                $"'{arch}.num_loops' = {rawNumLoops} is a looped transformer, but architecture '{arch}' " +
+                "is not supported by SharpMind's loop unrolling (supported: ouro, nanbeige).");
+        int numLoops = (int)rawNumLoops;
+        bool skipLoopFinalNorm = loopedArch &&
+            meta.GetLong($"{arch}.skip_loop_final_norm", 0) != 0;
+
         // MTP draft blocks sit at the end of the stack and are counted by
         // block_count, but llama.cpp runs only block_count - nextn in the main
         // pass (llama_hparams::n_layer() = n_layer_all - n_layer_nextn). Keeping
@@ -556,6 +572,8 @@ public sealed class GgufLoader(QuantizationOps qOps, string path, ModelConfig co
             VocabSize = vocabSize,
             HiddenDim = hiddenDim,
             NumLayers = numLayers,
+            NumLoops = numLoops,
+            SkipLoopFinalNorm = skipLoopFinalNorm,
             NextnPredictLayers = nextnPredictLayers,
             NumHeads = numHeads,
             NumKvHeads = numKvHeads,

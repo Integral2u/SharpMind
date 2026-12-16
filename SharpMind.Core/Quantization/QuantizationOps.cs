@@ -35,12 +35,14 @@ public abstract class QuantizationOps
         QuantDType.Q4_0 or QuantDType.Q4_1 or QuantDType.Q5_0 or QuantDType.Q5_1
             or QuantDType.Q8_0 or QuantDType.Q8_1 or QuantDType.IQ4_NL
             or QuantDType.MXFP4 => 32,
+        QuantDType.Q2_0 => 64,
+        QuantDType.Q1_0 or QuantDType.PTQ1_0 => 128,
         QuantDType.Q2_K or QuantDType.Q2_K_S
             or QuantDType.Q3_K or QuantDType.Q3_K_S or QuantDType.Q3_K_M or QuantDType.Q3_K_L
             or QuantDType.Q4_K or QuantDType.Q4_K_S or QuantDType.Q4_K_M
             or QuantDType.Q5_K or QuantDType.Q5_K_S or QuantDType.Q5_K_M
             or QuantDType.Q6_K or QuantDType.Q6_K_S or QuantDType.Q8_K
-            or QuantDType.TQ2_0 or QuantDType.TQ1_0 or QuantDType.Q1_0
+            or QuantDType.TQ2_0 or QuantDType.TQ1_0
             or QuantDType.IQ1_S or QuantDType.IQ1_M or QuantDType.IQ4_XS
             or QuantDType.IQ2_XXS or QuantDType.IQ2_XS or QuantDType.IQ3_XXS
             or QuantDType.IQ2_S or QuantDType.IQ3_S => 256,
@@ -89,7 +91,9 @@ public abstract class QuantizationOps
                 QuantDType.Q4_1 => GetFlatBlockByteCount(shape, 32, 20),
                 QuantDType.TQ2_0 => GetFlatBlockByteCount(shape, 256, 66),
                 QuantDType.TQ1_0 => GetFlatBlockByteCount(shape, 256, 54),
-                QuantDType.Q1_0 => GetFlatBlockByteCount(shape, 256, 34),
+                QuantDType.Q1_0 => GetFlatBlockByteCount(shape, 128, 18),
+                QuantDType.Q2_0 => GetFlatBlockByteCount(shape, 64, 18),
+                QuantDType.PTQ1_0 => GetFlatBlockByteCount(shape, 128, 28),
                 QuantDType.IQ1_S => GetFlatBlockByteCount(shape, 256, 50),
                 QuantDType.IQ1_M => GetFlatBlockByteCount(shape, 256, 56),
                 QuantDType.IQ4_XS => GetFlatBlockByteCount(shape, 256, 136),
@@ -140,7 +144,9 @@ public abstract class QuantizationOps
             QuantDType.I32 => totalElements * 4,
             QuantDType.TQ2_0 => GetBlockQuantByteCount(shape, 256, 66),
             QuantDType.TQ1_0 => GetBlockQuantByteCount(shape, 256, 54),
-            QuantDType.Q1_0 => GetBlockQuantByteCount(shape, 256, 34),
+            QuantDType.Q1_0 => GetBlockQuantByteCount(shape, 128, 18),
+            QuantDType.Q2_0 => GetBlockQuantByteCount(shape, 64, 18),
+            QuantDType.PTQ1_0 => GetBlockQuantByteCount(shape, 128, 28),
             QuantDType.IQ1_S => GetBlockQuantByteCount(shape, 256, 50),
             QuantDType.IQ1_M => GetBlockQuantByteCount(shape, 256, 56),
             QuantDType.IQ4_XS => GetBlockQuantByteCount(shape, 256, 136),
@@ -219,6 +225,8 @@ public abstract class QuantizationOps
             case QuantDType.TQ1_0: ReadTQ1_0(reader, data, n); break;
             case QuantDType.TQ2_0: ReadTQ2_0(reader, data, n); break;
             case QuantDType.Q1_0: ReadQ1_0(reader, data, n); break;
+            case QuantDType.Q2_0: ReadQ2_0(reader, data, n); break;
+            case QuantDType.PTQ1_0: ReadPTQ1_0(reader, data, n); break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(dType), dType, null);
         }
@@ -257,6 +265,8 @@ public abstract class QuantizationOps
         QuantDType.TQ1_0 => VecDotTQ1_0,
         QuantDType.TQ2_0 => VecDotTQ2_0,
         QuantDType.Q1_0 => VecDotQ1_0,
+        QuantDType.Q2_0 => VecDotQ2_0,
+        QuantDType.PTQ1_0 => VecDotPTQ1_0,
         _ => throw new ArgumentOutOfRangeException(nameof(dType), dType, null),
     };
 
@@ -295,6 +305,8 @@ public abstract class QuantizationOps
         QuantDType.TQ1_0 => QuantizedMatMulTQ1_0,
         QuantDType.TQ2_0 => QuantizedMatMulTQ2_0,
         QuantDType.Q1_0 => QuantizedMatMulQ1_0,
+        QuantDType.Q2_0 => QuantizedMatMulQ2_0,
+        QuantDType.PTQ1_0 => QuantizedMatMulPTQ1_0,
         _ => throw new ArgumentOutOfRangeException(nameof(dType), dType, null),
     };
 
@@ -545,39 +557,53 @@ public abstract class QuantizationOps
     public abstract unsafe float VecDotI32(float* input, byte* rawWeights, int col, int inFeatures);
 
     [PuzzleCornerPiece(QuantizationKeys.KeyVecDotIQ1_S, true, null,
-        "iq1_s_fma", $"{NS}.{nameof(QuantizationKernels.VecDotIQ1_S_Scalar)}",
-        "iq1_s_avx2", $"{NS}.{nameof(QuantizationKernels.VecDotIQ1_S_Scalar)}",
+        "iq1_s_fma", $"{NS}.{nameof(QuantizationKernels.VecDotIQ1_S_FMA)}",
+        "iq1_s_avx2", $"{NS}.{nameof(QuantizationKernels.VecDotIQ1_S_AVX2)}",
         "iq1_s_sse", $"{NS}.{nameof(QuantizationKernels.VecDotIQ1_S_Scalar)}",
         "iq1_s_scalar", $"{NS}.{nameof(QuantizationKernels.VecDotIQ1_S_Scalar)}")]
     public abstract unsafe float VecDotIQ1_S(float* input, byte* rawWeights, int col, int inFeatures);
 
     [PuzzleCornerPiece(QuantizationKeys.KeyVecDotIQ1_M, true, null,
-        "iq1_m_fma", $"{NS}.{nameof(QuantizationKernels.VecDotIQ1_M_Scalar)}",
-        "iq1_m_avx2", $"{NS}.{nameof(QuantizationKernels.VecDotIQ1_M_Scalar)}",
+        "iq1_m_fma", $"{NS}.{nameof(QuantizationKernels.VecDotIQ1_M_FMA)}",
+        "iq1_m_avx2", $"{NS}.{nameof(QuantizationKernels.VecDotIQ1_M_AVX2)}",
         "iq1_m_sse", $"{NS}.{nameof(QuantizationKernels.VecDotIQ1_M_Scalar)}",
         "iq1_m_scalar", $"{NS}.{nameof(QuantizationKernels.VecDotIQ1_M_Scalar)}")]
     public abstract unsafe float VecDotIQ1_M(float* input, byte* rawWeights, int col, int inFeatures);
 
     [PuzzleCornerPiece(QuantizationKeys.KeyVecDotTQ1_0, true, null,
-        "tq1_0_fma", $"{NS}.{nameof(QuantizationKernels.VecDotTQ1_0_Scalar)}",
-        "tq1_0_avx2", $"{NS}.{nameof(QuantizationKernels.VecDotTQ1_0_Scalar)}",
+        "tq1_0_fma", $"{NS}.{nameof(QuantizationKernels.VecDotTQ1_0_FMA)}",
+        "tq1_0_avx2", $"{NS}.{nameof(QuantizationKernels.VecDotTQ1_0_AVX2)}",
         "tq1_0_sse", $"{NS}.{nameof(QuantizationKernels.VecDotTQ1_0_Scalar)}",
         "tq1_0_scalar", $"{NS}.{nameof(QuantizationKernels.VecDotTQ1_0_Scalar)}")]
     public abstract unsafe float VecDotTQ1_0(float* input, byte* rawWeights, int col, int inFeatures);
 
     [PuzzleCornerPiece(QuantizationKeys.KeyVecDotTQ2_0, true, null,
         "tq2_0_fma", $"{NS}.{nameof(QuantizationKernels.VecDotTQ2_0_FMA)}",
-        "tq2_0_avx2", $"{NS}.{nameof(QuantizationKernels.VecDotTQ2_0_FMA)}",
+        "tq2_0_avx2", $"{NS}.{nameof(QuantizationKernels.VecDotTQ2_0_AVX2)}",
         "tq2_0_sse", $"{NS}.{nameof(QuantizationKernels.VecDotTQ2_0_Scalar)}",
         "tq2_0_scalar", $"{NS}.{nameof(QuantizationKernels.VecDotTQ2_0_Scalar)}")]
     public abstract unsafe float VecDotTQ2_0(float* input, byte* rawWeights, int col, int inFeatures);
 
     [PuzzleCornerPiece(QuantizationKeys.KeyVecDotQ1_0, true, null,
         "q1_0_fma", $"{NS}.{nameof(QuantizationKernels.VecDotQ1_0_FMA)}",
-        "q1_0_avx2", $"{NS}.{nameof(QuantizationKernels.VecDotQ1_0_FMA)}",
+        "q1_0_avx2", $"{NS}.{nameof(QuantizationKernels.VecDotQ1_0_AVX2)}",
         "q1_0_sse", $"{NS}.{nameof(QuantizationKernels.VecDotQ1_0_Scalar)}",
         "q1_0_scalar", $"{NS}.{nameof(QuantizationKernels.VecDotQ1_0_Scalar)}")]
     public abstract unsafe float VecDotQ1_0(float* input, byte* rawWeights, int col, int inFeatures);
+
+    [PuzzleCornerPiece(QuantizationKeys.KeyVecDotQ2_0, true, null,
+        "q2_0_fma", $"{NS}.{nameof(QuantizationKernels.VecDotQ2_0_FMA)}",
+        "q2_0_avx2", $"{NS}.{nameof(QuantizationKernels.VecDotQ2_0_AVX2)}",
+        "q2_0_sse", $"{NS}.{nameof(QuantizationKernels.VecDotQ2_0_Scalar)}",
+        "q2_0_scalar", $"{NS}.{nameof(QuantizationKernels.VecDotQ2_0_Scalar)}")]
+    public abstract unsafe float VecDotQ2_0(float* input, byte* rawWeights, int col, int inFeatures);
+
+    [PuzzleCornerPiece(QuantizationKeys.KeyVecDotPTQ1_0, true, null,
+        "ptq1_0_fma", $"{NS}.{nameof(QuantizationKernels.VecDotPTQ1_0_FMA)}",
+        "ptq1_0_avx2", $"{NS}.{nameof(QuantizationKernels.VecDotPTQ1_0_AVX2)}",
+        "ptq1_0_sse", $"{NS}.{nameof(QuantizationKernels.VecDotPTQ1_0_Scalar)}",
+        "ptq1_0_scalar", $"{NS}.{nameof(QuantizationKernels.VecDotPTQ1_0_Scalar)}")]
+    public abstract unsafe float VecDotPTQ1_0(float* input, byte* rawWeights, int col, int inFeatures);
 
     [PuzzleCornerPiece(QuantizationKeys.KeyQuantizedMatMulQ2K, true, null,
         "qmatmul_q2k_serial_fma", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulQ2K_Serial_FMA)}",
@@ -817,10 +843,10 @@ public abstract class QuantizationOps
     public abstract unsafe void QuantizedMatMulI32(float* input, byte* rawWeights, float* output, int M, int K, int N);
 
     [PuzzleCornerPiece(QuantizationKeys.KeyQuantizedMatMulIQ1_S, true, null,
-        "qmatmul_iq1_s_serial_fma", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulIQ1_S_Serial_Scalar)}",
-        "qmatmul_iq1_s_parallel_fma", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulIQ1_S_Parallel_Scalar)}",
-        "qmatmul_iq1_s_serial_avx2", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulIQ1_S_Serial_Scalar)}",
-        "qmatmul_iq1_s_parallel_avx2", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulIQ1_S_Parallel_Scalar)}",
+        "qmatmul_iq1_s_serial_fma", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulIQ1_S_Serial_FMA)}",
+        "qmatmul_iq1_s_parallel_fma", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulIQ1_S_Parallel_FMA)}",
+        "qmatmul_iq1_s_serial_avx2", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulIQ1_S_Serial_AVX2)}",
+        "qmatmul_iq1_s_parallel_avx2", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulIQ1_S_Parallel_AVX2)}",
         "qmatmul_iq1_s_serial_sse", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulIQ1_S_Serial_Scalar)}",
         "qmatmul_iq1_s_parallel_sse", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulIQ1_S_Parallel_Scalar)}",
         "qmatmul_iq1_s_serial_scalar", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulIQ1_S_Serial_Scalar)}",
@@ -828,10 +854,10 @@ public abstract class QuantizationOps
     public abstract unsafe void QuantizedMatMulIQ1_S(float* input, byte* rawWeights, float* output, int M, int K, int N);
 
     [PuzzleCornerPiece(QuantizationKeys.KeyQuantizedMatMulIQ1_M, true, null,
-        "qmatmul_iq1_m_serial_fma", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulIQ1_M_Serial_Scalar)}",
-        "qmatmul_iq1_m_parallel_fma", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulIQ1_M_Parallel_Scalar)}",
-        "qmatmul_iq1_m_serial_avx2", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulIQ1_M_Serial_Scalar)}",
-        "qmatmul_iq1_m_parallel_avx2", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulIQ1_M_Parallel_Scalar)}",
+        "qmatmul_iq1_m_serial_fma", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulIQ1_M_Serial_FMA)}",
+        "qmatmul_iq1_m_parallel_fma", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulIQ1_M_Parallel_FMA)}",
+        "qmatmul_iq1_m_serial_avx2", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulIQ1_M_Serial_AVX2)}",
+        "qmatmul_iq1_m_parallel_avx2", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulIQ1_M_Parallel_AVX2)}",
         "qmatmul_iq1_m_serial_sse", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulIQ1_M_Serial_Scalar)}",
         "qmatmul_iq1_m_parallel_sse", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulIQ1_M_Parallel_Scalar)}",
         "qmatmul_iq1_m_serial_scalar", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulIQ1_M_Serial_Scalar)}",
@@ -839,10 +865,10 @@ public abstract class QuantizationOps
     public abstract unsafe void QuantizedMatMulIQ1_M(float* input, byte* rawWeights, float* output, int M, int K, int N);
 
     [PuzzleCornerPiece(QuantizationKeys.KeyQuantizedMatMulTQ1_0, true, null,
-        "qmatmul_tq1_0_serial_fma", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulTQ1_0_Serial_Scalar)}",
-        "qmatmul_tq1_0_parallel_fma", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulTQ1_0_Parallel_Scalar)}",
-        "qmatmul_tq1_0_serial_avx2", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulTQ1_0_Serial_Scalar)}",
-        "qmatmul_tq1_0_parallel_avx2", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulTQ1_0_Parallel_Scalar)}",
+        "qmatmul_tq1_0_serial_fma", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulTQ1_0_Serial_FMA)}",
+        "qmatmul_tq1_0_parallel_fma", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulTQ1_0_Parallel_FMA)}",
+        "qmatmul_tq1_0_serial_avx2", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulTQ1_0_Serial_AVX2)}",
+        "qmatmul_tq1_0_parallel_avx2", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulTQ1_0_Parallel_AVX2)}",
         "qmatmul_tq1_0_serial_sse", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulTQ1_0_Serial_Scalar)}",
         "qmatmul_tq1_0_parallel_sse", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulTQ1_0_Parallel_Scalar)}",
         "qmatmul_tq1_0_serial_scalar", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulTQ1_0_Serial_Scalar)}",
@@ -852,8 +878,8 @@ public abstract class QuantizationOps
     [PuzzleCornerPiece(QuantizationKeys.KeyQuantizedMatMulTQ2_0, true, null,
         "qmatmul_tq2_0_serial_fma", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulTQ2_0_Serial_FMA)}",
         "qmatmul_tq2_0_parallel_fma", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulTQ2_0_Parallel_FMA)}",
-        "qmatmul_tq2_0_serial_avx2", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulTQ2_0_Serial_FMA)}",
-        "qmatmul_tq2_0_parallel_avx2", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulTQ2_0_Parallel_FMA)}",
+        "qmatmul_tq2_0_serial_avx2", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulTQ2_0_Serial_AVX2)}",
+        "qmatmul_tq2_0_parallel_avx2", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulTQ2_0_Parallel_AVX2)}",
         "qmatmul_tq2_0_serial_sse", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulTQ2_0_Serial_Scalar)}",
         "qmatmul_tq2_0_parallel_sse", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulTQ2_0_Parallel_Scalar)}",
         "qmatmul_tq2_0_serial_scalar", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulTQ2_0_Serial_Scalar)}",
@@ -863,13 +889,35 @@ public abstract class QuantizationOps
     [PuzzleCornerPiece(QuantizationKeys.KeyQuantizedMatMulQ1_0, true, null,
         "qmatmul_q1_0_serial_fma", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulQ1_0_Serial_FMA)}",
         "qmatmul_q1_0_parallel_fma", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulQ1_0_Parallel_FMA)}",
-        "qmatmul_q1_0_serial_avx2", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulQ1_0_Serial_FMA)}",
-        "qmatmul_q1_0_parallel_avx2", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulQ1_0_Parallel_FMA)}",
+        "qmatmul_q1_0_serial_avx2", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulQ1_0_Serial_AVX2)}",
+        "qmatmul_q1_0_parallel_avx2", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulQ1_0_Parallel_AVX2)}",
         "qmatmul_q1_0_serial_sse", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulQ1_0_Serial_Scalar)}",
         "qmatmul_q1_0_parallel_sse", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulQ1_0_Parallel_Scalar)}",
         "qmatmul_q1_0_serial_scalar", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulQ1_0_Serial_Scalar)}",
         "qmatmul_q1_0_parallel_scalar", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulQ1_0_Parallel_Scalar)}")]
     public abstract unsafe void QuantizedMatMulQ1_0(float* input, byte* rawWeights, float* output, int M, int K, int N);
+
+    [PuzzleCornerPiece(QuantizationKeys.KeyQuantizedMatMulQ2_0, true, null,
+        "qmatmul_q2_0_serial_fma", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulQ2_0_Serial_FMA)}",
+        "qmatmul_q2_0_parallel_fma", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulQ2_0_Parallel_FMA)}",
+        "qmatmul_q2_0_serial_avx2", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulQ2_0_Serial_AVX2)}",
+        "qmatmul_q2_0_parallel_avx2", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulQ2_0_Parallel_AVX2)}",
+        "qmatmul_q2_0_serial_sse", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulQ2_0_Serial_Scalar)}",
+        "qmatmul_q2_0_parallel_sse", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulQ2_0_Parallel_Scalar)}",
+        "qmatmul_q2_0_serial_scalar", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulQ2_0_Serial_Scalar)}",
+        "qmatmul_q2_0_parallel_scalar", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulQ2_0_Parallel_Scalar)}")]
+    public abstract unsafe void QuantizedMatMulQ2_0(float* input, byte* rawWeights, float* output, int M, int K, int N);
+
+    [PuzzleCornerPiece(QuantizationKeys.KeyQuantizedMatMulPTQ1_0, true, null,
+        "qmatmul_ptq1_0_serial_fma", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulPTQ1_0_Serial_FMA)}",
+        "qmatmul_ptq1_0_parallel_fma", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulPTQ1_0_Parallel_FMA)}",
+        "qmatmul_ptq1_0_serial_avx2", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulPTQ1_0_Serial_AVX2)}",
+        "qmatmul_ptq1_0_parallel_avx2", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulPTQ1_0_Parallel_AVX2)}",
+        "qmatmul_ptq1_0_serial_sse", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulPTQ1_0_Serial_Scalar)}",
+        "qmatmul_ptq1_0_parallel_sse", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulPTQ1_0_Parallel_Scalar)}",
+        "qmatmul_ptq1_0_serial_scalar", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulPTQ1_0_Serial_Scalar)}",
+        "qmatmul_ptq1_0_parallel_scalar", $"{NS}.{nameof(QuantizationKernels.QuantizedMatMulPTQ1_0_Parallel_Scalar)}")]
+    public abstract unsafe void QuantizedMatMulPTQ1_0(float* input, byte* rawWeights, float* output, int M, int K, int N);
 
     [PuzzleCornerPiece(QuantizationKeys.KeyReadQ8_0, true, null,
         "read_q8_0_fma", $"{NS}.{nameof(QuantizationKernels.ReadQ8_0_Scalar)}",
@@ -1087,6 +1135,20 @@ public abstract class QuantizationOps
         "read_q1_0_sse", $"{NS}.{nameof(QuantizationKernels.ReadQ1_0_Scalar)}",
         "read_q1_0_scalar", $"{NS}.{nameof(QuantizationKernels.ReadQ1_0_Scalar)}")]
     public abstract void ReadQ1_0(BinaryReader reader, Span<float> data, int n);
+
+    [PuzzleCornerPiece(QuantizationKeys.KeyReadQ2_0, true, null,
+        "read_q2_0_fma", $"{NS}.{nameof(QuantizationKernels.ReadQ2_0_Scalar)}",
+        "read_q2_0_avx2", $"{NS}.{nameof(QuantizationKernels.ReadQ2_0_Scalar)}",
+        "read_q2_0_sse", $"{NS}.{nameof(QuantizationKernels.ReadQ2_0_Scalar)}",
+        "read_q2_0_scalar", $"{NS}.{nameof(QuantizationKernels.ReadQ2_0_Scalar)}")]
+    public abstract void ReadQ2_0(BinaryReader reader, Span<float> data, int n);
+
+    [PuzzleCornerPiece(QuantizationKeys.KeyReadPTQ1_0, true, null,
+        "read_ptq1_0_fma", $"{NS}.{nameof(QuantizationKernels.ReadPTQ1_0_Scalar)}",
+        "read_ptq1_0_avx2", $"{NS}.{nameof(QuantizationKernels.ReadPTQ1_0_Scalar)}",
+        "read_ptq1_0_sse", $"{NS}.{nameof(QuantizationKernels.ReadPTQ1_0_Scalar)}",
+        "read_ptq1_0_scalar", $"{NS}.{nameof(QuantizationKernels.ReadPTQ1_0_Scalar)}")]
+    public abstract void ReadPTQ1_0(BinaryReader reader, Span<float> data, int n);
 
     [PuzzleCornerPiece(QuantizationKeys.KeyHSum256, true, null,
         "hsum_fma", $"{MH}.{nameof(MathHelpers.HSum256_Avx)}",

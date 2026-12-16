@@ -38,6 +38,8 @@ public static class QuantizationKeys
     public const string KeyVecDotTQ1_0 = "vecdot_tq1_0";
     public const string KeyVecDotTQ2_0 = "vecdot_tq2_0";
     public const string KeyVecDotQ1_0 = "vecdot_q1_0";
+    public const string KeyVecDotQ2_0 = "vecdot_q2_0";
+    public const string KeyVecDotPTQ1_0 = "vecdot_ptq1_0";
 
     public const string KeyQuantizedMatMulQ2K = "qmatmul_q2k";
     public const string KeyQuantizedMatMulQ3K = "qmatmul_q3k";
@@ -86,6 +88,8 @@ public static class QuantizationKeys
     public const string KeyReadTQ1_0 = "read_tq1_0";
     public const string KeyReadTQ2_0 = "read_tq2_0";
     public const string KeyReadQ1_0 = "read_q1_0";
+    public const string KeyReadQ2_0 = "read_q2_0";
+    public const string KeyReadPTQ1_0 = "read_ptq1_0";
 
     public const string KeyQuantizedMatMulF32 = "qmatmul_f32";
     public const string KeyQuantizedMatMulF16 = "qmatmul_f16";
@@ -98,6 +102,8 @@ public static class QuantizationKeys
     public const string KeyQuantizedMatMulTQ1_0 = "qmatmul_tq1_0";
     public const string KeyQuantizedMatMulTQ2_0 = "qmatmul_tq2_0";
     public const string KeyQuantizedMatMulQ1_0 = "qmatmul_q1_0";
+    public const string KeyQuantizedMatMulQ2_0 = "qmatmul_q2_0";
+    public const string KeyQuantizedMatMulPTQ1_0 = "qmatmul_ptq1_0";
 
     public const string KeyWideByte16 = "widebyte16";
     public const string KeyWideByte32 = "widebyte32";

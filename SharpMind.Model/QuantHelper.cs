@@ -35,8 +35,10 @@ public static class QuantHelper
         QuantDType.IQ1_S => "iq1_s",
         QuantDType.IQ1_M => "iq1_m",
         QuantDType.Q1_0 => "q1_0",
+        QuantDType.Q2_0 => "q2_0",
         QuantDType.TQ1_0 => "tq1_0",
         QuantDType.TQ2_0 => "tq2_0",
+        QuantDType.PTQ1_0 => "ptq1_0",
         QuantDType.F16 => "f16",
         QuantDType.BF16 => "bf16",
         _ => "f32"

@@ -269,17 +269,21 @@ public sealed class ModelManager : IDisposable
         IKVCache[]? caches = null;
         try
         {
-            caches = new IKVCache[cfg.NumLayers];
+            int logicalLayers = cfg.NumLogicalLayers;
+            caches = new IKVCache[logicalLayers];
             for (int i = 0; i < caches.Length; i++)
-                caches[i] = cfg.IsShortConvLayer(i)
+            {
+                int phys = cfg.PhysicalLayerIndex(i);
+                caches[i] = cfg.IsShortConvLayer(phys)
                     ? new ShortConvCache(cfg.ShortConvCacheLength - 1, cfg.HiddenDim, 1, chunk * Passes)
-                    : cfg.IsRecurrentLayer(i)
+                    : cfg.IsRecurrentLayer(phys)
                         ? new DeltaNetCache(cfg.SsmConvKernel, cfg.SsmConvDim, cfg.SsmTimeStepRank,
                             cfg.SsmStateSize, cfg.SsmValueHeadDim, 1, chunk * Passes)
-                        : new KVCache(1, cfg.NumKvHeads, chunk * Passes, cfg.HeadDimForLayer(i));
+                        : new KVCache(1, cfg.NumKvHeads, chunk * Passes, cfg.HeadDimForLayer(phys));
+            }
 
             using var ws = new Core.Memory.Workspace(Core.Memory.Workspace.CalculateRequiredSize(
-                cfg.HiddenDim, cfg.FfnDim, cfg.VocabSize, cfg.NumLayers, chunk));
+                cfg.HiddenDim, cfg.FfnDim, cfg.VocabSize, cfg.NumLogicalLayers, chunk));
 
             for (int p = 0; p < Passes && !ct.IsCancellationRequested; p++)
             {

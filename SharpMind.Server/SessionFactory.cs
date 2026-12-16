@@ -76,7 +76,7 @@ public sealed class SessionFactory(SharpMindServerOptions options, PrefixCache p
             batcher = _batches!.Get(loaded);
             bool addBos = ModelMetaData.ResolveAddBos(loaded.Meta, loaded.Tokenizer.UseSentencePieceMerge);
             bool addEos = ModelMetaData.ResolveAddEos(loaded.Meta);
-            int layers = loaded.Model.Config.NumLayers;
+            int layers = loaded.Model.Config.NumLogicalLayers;
             generatorFactory = () => new BatchedGeneratorAdapter<KVCacherBuilder>(
                 batcher, loaded.Tokenizer, layers, addBos, addEos);
         }

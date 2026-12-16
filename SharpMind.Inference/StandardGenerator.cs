@@ -121,29 +121,32 @@ public sealed class StandardGenerator<T> : IGenerator<T> where T : IKVCacheBuild
         }
         else
         {
-            int numLayers = model.Config.NumLayers;
+            int numLayers = model.Config.NumLogicalLayers;
             int maxSeqLen = ModelConfig.ComputeMaxCacheLength(model.Config, maxCacheLen);
             int numKvHeads = model.Config.NumKvHeads;
 
             _caches = new IKVCache[numLayers];
             for (int i = 0; i < numLayers; i++)
-                _caches[i] = model.Config.IsShortConvLayer(i)
+            {
+                int phys = model.Config.PhysicalLayerIndex(i);
+                _caches[i] = model.Config.IsShortConvLayer(phys)
                     ? new ShortConvCache(model.Config.ShortConvCacheLength - 1, model.Config.HiddenDim, 1, maxSeqLen)
-                    : model.Config.IsRecurrentLayer(i)
+                    : model.Config.IsRecurrentLayer(phys)
                         ? new DeltaNetCache(model.Config.SsmConvKernel, model.Config.SsmConvDim,
                             model.Config.SsmTimeStepRank, model.Config.SsmStateSize,
                             model.Config.SsmValueHeadDim, 1, maxSeqLen)
                         : model.Config.IsMla
                             ? new T().CreateMlaKvCache(1, maxSeqLen,
                                 model.Config.KvLoraRank + model.Config.MlaRopeHeadDim)
-                            : new T().CreateKVCache(1, numKvHeads, maxSeqLen, model.Config.HeadDimForLayer(i));
+                            : new T().CreateKVCache(1, numKvHeads, maxSeqLen, model.Config.HeadDimForLayer(phys));
+            }
         }
 
         _cacheTokens = _caches[0].Length == 0 ? [] : null;
         _position = _caches[0].Length;
 
         _defaultRng = seed.HasValue ? new Random(seed.Value) : Random.Shared;
-        _workspace = MemoryHelpers.CreateWorkspace(Workspace.CalculateRequiredSize(model.Config.HiddenDim,model.Config.FfnDim,model.Config.VocabSize,model.Config.NumLayers, model.Config.MaxSeqLen));
+        _workspace = MemoryHelpers.CreateWorkspace(Workspace.CalculateRequiredSize(model.Config.HiddenDim,model.Config.FfnDim,model.Config.VocabSize,model.Config.NumLogicalLayers, model.Config.MaxSeqLen));
     }
 
     // Public API

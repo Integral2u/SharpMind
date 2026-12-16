@@ -22,6 +22,7 @@ enum QuantDType
         I8 = 16, I16 = 17, I32 = 18,
         IQ1_S = 19, IQ4_NL = 20, IQ1_M = 21, TQ1_0 = 22, TQ2_0 = 23,
         BF16 = 30,
+        Q1_0 = 41, Q2_0 = 42, PTQ1_0 = 143,
     }
 
     // IQ4_NL non-linear dequant lookup table (matches SharpMind)
@@ -772,7 +773,7 @@ static float VecDotF16(ReadOnlySpan<float> input, ReadOnlySpan<byte> rawWeights,
         return (float)sum;
     }
 
-    // ===== TQ2_0 (ternary 2-bit, block_tq2_0: d[2]+qs[64]=66B, 256 el) =====
+    // ===== TQ2_0 (ternary 2-bit, block_tq2_0: qs[64]+d[2]=66B, 256 el) =====
 
     static float VecDotTQ2_0(ReadOnlySpan<float> input, ReadOnlySpan<byte> rawWeights, int col, int inFeatures)
     {
@@ -783,26 +784,30 @@ static float VecDotF16(ReadOnlySpan<float> input, ReadOnlySpan<byte> rawWeights,
         for (int b = 0; b < nBlocks; b++)
         {
             int blockOff = col * nBlocks * blockBytes + b * blockBytes;
-            float d = HalfToFloat(BitConverter.ToUInt16(rawWeights.Slice(blockOff, 2)));
+            float d = HalfToFloat(BitConverter.ToUInt16(rawWeights.Slice(blockOff + 64, 2)));
             int blockEnd = Math.Min(qk, inFeatures - b * qk);
-            for (int i = 0; i < blockEnd; i++)
-            {
-                int byteIdx = i / 4;
-                int shift = (i % 4) * 2;
-                int v = (rawWeights[blockOff + 2 + byteIdx] >> shift) & 3;
-                sum += input[b * qk + i] * ((v - 1) * d);
-            }
+            int o = 0;
+            for (int j = 0; j < 64; j += 32)
+                for (int l = 0; l < 4; l++)
+                    for (int m = 0; m < 32; m++)
+                    {
+                        if (o < blockEnd)
+                        {
+                            int q = (rawWeights[blockOff + j + m] >> (l * 2)) & 3;
+                            sum += input[b * qk + o] * ((q - 1) * d);
+                        }
+                        o++;
+                    }
         }
         return (float)sum;
     }
+    // ===== TQ1_0 (ternary 1-bit, base-3 packing: qs[48]+qh[4]+d[2]=54B, 256 el) =====
 
-    // ===== TQ1_0 (ternary 1-bit, base-3 packing: qs0[32]+qs1[16]+qh[4]+d[2]=54B, 256 el) =====
-
-    static int DecodeTQ1_Digit(byte b, int pos)
+    static byte DecodeTQ1_Digit(byte raw, int n)
     {
-        int div = 1;
-        for (int i = 0; i < pos; i++) div *= 3;
-        return (b / div) % 3;
+        byte[] pow3 = [1, 3, 9, 27, 81];
+        byte q = (byte)(raw * pow3[n]);
+        return (byte)((q * 3) >> 8);
     }
 
     static float VecDotTQ1_0(ReadOnlySpan<float> input, ReadOnlySpan<byte> rawWeights, int col, int inFeatures)
@@ -816,35 +821,31 @@ static float VecDotF16(ReadOnlySpan<float> input, ReadOnlySpan<byte> rawWeights,
             int blockOff = col * nBlocks * blockBytes + b * blockBytes;
             float d = HalfToFloat(BitConverter.ToUInt16(rawWeights.Slice(blockOff + 52, 2)));
             int blockEnd = Math.Min(qk, inFeatures - b * qk);
-            for (int i = 0; i < blockEnd; i++)
-            {
-                int v;
-                if (i < 160)
+            int o = 0;
+            for (int n = 0; n < 5; n++)
+                for (int m = 0; m < 32; m++)
                 {
-                    int byteIdx = i / 5;
-                    int subIdx = i % 5;
-                    v = DecodeTQ1_Digit(rawWeights[blockOff + byteIdx], subIdx);
+                    if (o < blockEnd)
+                        sum += input[b * qk + o] * ((DecodeTQ1_Digit(rawWeights[blockOff + m], n) - 1) * d);
+                    o++;
                 }
-                else if (i < 240)
+            for (int n = 0; n < 5; n++)
+                for (int m = 0; m < 16; m++)
                 {
-                    int idx = i - 160;
-                    int byteIdx = idx / 5;
-                    int subIdx = idx % 5;
-                    v = DecodeTQ1_Digit(rawWeights[blockOff + 32 + byteIdx], subIdx);
+                    if (o < blockEnd)
+                        sum += input[b * qk + o] * ((DecodeTQ1_Digit(rawWeights[blockOff + 32 + m], n) - 1) * d);
+                    o++;
                 }
-                else
+            for (int n = 0; n < 4; n++)
+                for (int j = 0; j < 4; j++)
                 {
-                    int idx = i - 240;
-                    int byteIdx = idx / 4;
-                    int subIdx = idx % 4;
-                    v = DecodeTQ1_Digit(rawWeights[blockOff + 48 + byteIdx], subIdx);
+                    if (o < blockEnd)
+                        sum += input[b * qk + o] * ((DecodeTQ1_Digit(rawWeights[blockOff + 48 + j], n) - 1) * d);
+                    o++;
                 }
-                sum += input[b * qk + i] * ((v - 1) * d);
-            }
         }
         return (float)sum;
     }
-
     // ===== IQ1_S (1.56 bpw: d[2]+qs[32]+qh[16]=50B, 256 el; grid-based dequant) =====
 
     static float VecDotIQ1_S(ReadOnlySpan<float> input, ReadOnlySpan<byte> rawWeights, int col, int inFeatures)
@@ -881,7 +882,7 @@ static float VecDotF16(ReadOnlySpan<float> input, ReadOnlySpan<byte> rawWeights,
         return (float)sum;
     }
 
-    // ===== IQ1_M (1.75 bpw: qs[32]+qh[16]+iq1m_scale_t[6]=56B, 256 el; grid-based dequant) =====
+    // ===== IQ1_M (1.75 bpw: qs[32]+qh[16]+scales[8]=56B, 256 el; grid-based dequant) =====
 
     static float VecDotIQ1_M(ReadOnlySpan<float> input, ReadOnlySpan<byte> rawWeights, int col, int inFeatures)
     {
@@ -893,27 +894,42 @@ static float VecDotF16(ReadOnlySpan<float> input, ReadOnlySpan<byte> rawWeights,
         for (int b = 0; b < nBlocks; b++)
         {
             int blockOff = col * nBlocks * blockBytes + b * blockBytes;
-            uint lo = BitConverter.ToUInt32(rawWeights.Slice(blockOff + 48, 4));
-            uint hi = BitConverter.ToUInt16(rawWeights.Slice(blockOff + 52, 2));
-            uint packed = lo | (hi << 16);
-            ushort halfBits = (ushort)(((packed >> 12) & 0x000F) | ((packed >> 8) & 0x00F0) | ((packed >> 4) & 0x0F00) | (packed & 0xF000));
+            ushort sc0 = BitConverter.ToUInt16(rawWeights.Slice(blockOff + 48, 2));
+            ushort sc1 = BitConverter.ToUInt16(rawWeights.Slice(blockOff + 50, 2));
+            ushort sc2 = BitConverter.ToUInt16(rawWeights.Slice(blockOff + 52, 2));
+            ushort sc3 = BitConverter.ToUInt16(rawWeights.Slice(blockOff + 54, 2));
+            ushort halfBits = (ushort)((sc0 >> 12) | ((sc1 >> 8) & 0x00F0) | ((sc2 >> 4) & 0x0F00) | (sc3 & 0xF000));
             float d = HalfToFloat(halfBits);
             int blockEnd = Math.Min(qk, inFeatures - b * qk);
-            for (int g = 0; g < 8 && g * 32 < blockEnd; g++)
+            int o = 0;
+            for (int ib = 0; ib < 8; ib++)
             {
-                ushort qhWord = BitConverter.ToUInt16(rawWeights.Slice(blockOff + 32 + g * 2, 2));
-                float dl = d * (2 * ((qhWord >> 12) & 7) + 1);
-                float delta = (qhWord & 0x8000) == 0 ? 0.125f : -0.125f;
-                int groupEnd = Math.Min(32, blockEnd - g * 32);
-                for (int s = 0; s < 4 && s * 8 < groupEnd; s++)
+                ushort scWord = BitConverter.ToUInt16(rawWeights.Slice(blockOff + 48 + (ib / 2) * 2, 2));
+                int shift = 6 * (ib & 1);
+                float dl1 = d * (2 * ((scWord >> (shift + 0)) & 7) + 1);
+                float dl2 = d * (2 * ((scWord >> (shift + 3)) & 7) + 1);
+                byte qh0 = rawWeights[blockOff + 32 + 2 * ib];
+                byte qh1 = rawWeights[blockOff + 32 + 2 * ib + 1];
+                int[] idx = [
+                    rawWeights[blockOff + 4 * ib + 0] | ((qh0 << 8) & 0x700),
+                    rawWeights[blockOff + 4 * ib + 1] | ((qh0 << 4) & 0x700),
+                    rawWeights[blockOff + 4 * ib + 2] | ((qh1 << 8) & 0x700),
+                    rawWeights[blockOff + 4 * ib + 3] | ((qh1 << 4) & 0x700),
+                ];
+                float[] deltas = [
+                    (qh0 & 0x08) != 0 ? -0.125f : 0.125f,
+                    (qh0 & 0x80) != 0 ? -0.125f : 0.125f,
+                    (qh1 & 0x08) != 0 ? -0.125f : 0.125f,
+                    (qh1 & 0x80) != 0 ? -0.125f : 0.125f,
+                ];
+                for (int l = 0; l < 4; l++)
                 {
-                    int extra = (qhWord >> (s * 3)) & 7;
-                    int gridIdx = rawWeights[blockOff + g * 4 + s] | (extra << 8);
-                    int subEnd = Math.Min(8, groupEnd - s * 8);
-                    for (int k = 0; k < subEnd; k++)
+                    float scale = l < 2 ? dl1 : dl2;
+                    for (int k = 0; k < 8; k++)
                     {
-                        float gv = grid[gridIdx * 8 + k];
-                        sum += input[b * qk + g * 32 + s * 8 + k] * (dl * (gv + delta));
+                        if (o < blockEnd)
+                            sum += input[b * qk + o] * (scale * (grid[idx[l] * 8 + k] + deltas[l]));
+                        o++;
                     }
                 }
             }
@@ -921,6 +937,88 @@ static float VecDotF16(ReadOnlySpan<float> input, ReadOnlySpan<byte> rawWeights,
         return (float)sum;
     }
 
+    // ===== Q1_0 (1.125 bpw: d[2]+qs[16]=18B, 128 el) =====
+
+    static float VecDotQ1_0(ReadOnlySpan<float> input, ReadOnlySpan<byte> rawWeights, int col, int inFeatures)
+    {
+        const int blockBytes = 18;
+        const int qk = 128;
+        int nBlocks = (inFeatures + qk - 1) / qk;
+        double sum = 0;
+        for (int b = 0; b < nBlocks; b++)
+        {
+            int blockOff = col * nBlocks * blockBytes + b * blockBytes;
+            float d = HalfToFloat(BitConverter.ToUInt16(rawWeights.Slice(blockOff, 2)));
+            int blockEnd = Math.Min(qk, inFeatures - b * qk);
+            for (int i = 0; i < blockEnd; i++)
+            {
+                int bit = (rawWeights[blockOff + 2 + (i >> 3)] >> (i & 7)) & 1;
+                sum += input[b * qk + i] * (bit != 0 ? d : -d);
+            }
+        }
+        return (float)sum;
+    }
+
+    // ===== Q2_0 (2.25 bpw: d[2]+qs[16]=18B, 64 el) =====
+
+    static float VecDotQ2_0(ReadOnlySpan<float> input, ReadOnlySpan<byte> rawWeights, int col, int inFeatures)
+    {
+        const int blockBytes = 18;
+        const int qk = 64;
+        int nBlocks = (inFeatures + qk - 1) / qk;
+        double sum = 0;
+        for (int b = 0; b < nBlocks; b++)
+        {
+            int blockOff = col * nBlocks * blockBytes + b * blockBytes;
+            float d = HalfToFloat(BitConverter.ToUInt16(rawWeights.Slice(blockOff, 2)));
+            int blockEnd = Math.Min(qk, inFeatures - b * qk);
+            for (int i = 0; i < blockEnd; i++)
+            {
+                int q = (rawWeights[blockOff + 2 + (i >> 2)] >> ((i & 3) * 2)) & 3;
+                sum += input[b * qk + i] * ((q - 1) * d);
+            }
+        }
+        return (float)sum;
+    }
+
+    // ===== PTQ1_0 (1.75 bpw group-128 ternary: qs[24]+qh[2]+d[2]=28B, 128 el) =====
+
+    static float VecDotPTQ1_0(ReadOnlySpan<float> input, ReadOnlySpan<byte> rawWeights, int col, int inFeatures)
+    {
+        const int blockBytes = 28;
+        const int qk = 128;
+        int nBlocks = (inFeatures + qk - 1) / qk;
+        double sum = 0;
+        for (int b = 0; b < nBlocks; b++)
+        {
+            int blockOff = col * nBlocks * blockBytes + b * blockBytes;
+            float d = HalfToFloat(BitConverter.ToUInt16(rawWeights.Slice(blockOff + 26, 2)));
+            int blockEnd = Math.Min(qk, inFeatures - b * qk);
+            int o = 0;
+            for (int n = 0; n < 5; n++)
+                for (int m = 0; m < 16; m++)
+                {
+                    if (o < blockEnd)
+                        sum += input[b * qk + o] * ((DecodeTQ1_Digit(rawWeights[blockOff + m], n) - 1) * d);
+                    o++;
+                }
+            for (int n = 0; n < 5; n++)
+                for (int m = 0; m < 8; m++)
+                {
+                    if (o < blockEnd)
+                        sum += input[b * qk + o] * ((DecodeTQ1_Digit(rawWeights[blockOff + 16 + m], n) - 1) * d);
+                    o++;
+                }
+            for (int n = 0; n < 4; n++)
+                for (int h = 0; h < 2; h++)
+                {
+                    if (o < blockEnd)
+                        sum += input[b * qk + o] * ((DecodeTQ1_Digit(rawWeights[blockOff + 24 + h], n) - 1) * d);
+                    o++;
+                }
+        }
+        return (float)sum;
+    }
     // ===== Integer raw types (unquantized) =====
 
     static float VecDotI8(ReadOnlySpan<float> input, ReadOnlySpan<byte> rawWeights, int col, int inFeatures)
@@ -1354,15 +1452,20 @@ static float[] ReadF16(ReadOnlySpan<byte> rawWeights, int n)
         for (int b = 0; b < nBlocks; b++)
         {
             int blockOff = b * blockBytes;
-            float d = HalfToFloat(BitConverter.ToUInt16(rawWeights.Slice(blockOff, 2)));
+            float d = HalfToFloat(BitConverter.ToUInt16(rawWeights.Slice(blockOff + 64, 2)));
             int blockEnd = Math.Min(qk, n - b * qk);
-            for (int i = 0; i < blockEnd; i++)
-            {
-                int byteIdx = i / 4;
-                int shift = (i % 4) * 2;
-                int v = (rawWeights[blockOff + 2 + byteIdx] >> shift) & 3;
-                result[b * qk + i] = (v - 1) * d;
-            }
+            int o = 0;
+            for (int j = 0; j < 64; j += 32)
+                for (int l = 0; l < 4; l++)
+                    for (int m = 0; m < 32; m++)
+                    {
+                        if (o < blockEnd)
+                        {
+                            int q = (rawWeights[blockOff + j + m] >> (l * 2)) & 3;
+                            result[b * qk + o] = (q - 1) * d;
+                        }
+                        o++;
+                    }
         }
         return result;
     }
@@ -1378,35 +1481,31 @@ static float[] ReadF16(ReadOnlySpan<byte> rawWeights, int n)
             int blockOff = b * blockBytes;
             float d = HalfToFloat(BitConverter.ToUInt16(rawWeights.Slice(blockOff + 52, 2)));
             int blockEnd = Math.Min(qk, n - b * qk);
-            for (int i = 0; i < blockEnd; i++)
-            {
-                int v;
-                if (i < 160)
+            int o = 0;
+            for (int k = 0; k < 5; k++)
+                for (int m = 0; m < 32; m++)
                 {
-                    int byteIdx = i / 5;
-                    int subIdx = i % 5;
-                    v = DecodeTQ1_Digit(rawWeights[blockOff + byteIdx], subIdx);
+                    if (o < blockEnd)
+                        result[b * qk + o] = (DecodeTQ1_Digit(rawWeights[blockOff + m], k) - 1) * d;
+                    o++;
                 }
-                else if (i < 240)
+            for (int k = 0; k < 5; k++)
+                for (int m = 0; m < 16; m++)
                 {
-                    int idx = i - 160;
-                    int byteIdx = idx / 5;
-                    int subIdx = idx % 5;
-                    v = DecodeTQ1_Digit(rawWeights[blockOff + 32 + byteIdx], subIdx);
+                    if (o < blockEnd)
+                        result[b * qk + o] = (DecodeTQ1_Digit(rawWeights[blockOff + 32 + m], k) - 1) * d;
+                    o++;
                 }
-                else
+            for (int k = 0; k < 4; k++)
+                for (int j = 0; j < 4; j++)
                 {
-                    int idx = i - 240;
-                    int byteIdx = idx / 4;
-                    int subIdx = idx % 4;
-                    v = DecodeTQ1_Digit(rawWeights[blockOff + 48 + byteIdx], subIdx);
+                    if (o < blockEnd)
+                        result[b * qk + o] = (DecodeTQ1_Digit(rawWeights[blockOff + 48 + j], k) - 1) * d;
+                    o++;
                 }
-                result[b * qk + i] = (v - 1) * d;
-            }
         }
         return result;
     }
-
     static float[] ReadIQ1_S(ReadOnlySpan<byte> rawWeights, int n)
     {
         const int blockBytes = 50;
@@ -1451,27 +1550,42 @@ static float[] ReadF16(ReadOnlySpan<byte> rawWeights, int n)
         for (int b = 0; b < nBlocks; b++)
         {
             int blockOff = b * blockBytes;
-            uint lo = BitConverter.ToUInt32(rawWeights.Slice(blockOff + 48, 4));
-            uint hi = BitConverter.ToUInt16(rawWeights.Slice(blockOff + 52, 2));
-            uint packed = lo | (hi << 16);
-            ushort halfBits = (ushort)(((packed >> 12) & 0x000F) | ((packed >> 8) & 0x00F0) | ((packed >> 4) & 0x0F00) | (packed & 0xF000));
+            ushort sc0 = BitConverter.ToUInt16(rawWeights.Slice(blockOff + 48, 2));
+            ushort sc1 = BitConverter.ToUInt16(rawWeights.Slice(blockOff + 50, 2));
+            ushort sc2 = BitConverter.ToUInt16(rawWeights.Slice(blockOff + 52, 2));
+            ushort sc3 = BitConverter.ToUInt16(rawWeights.Slice(blockOff + 54, 2));
+            ushort halfBits = (ushort)((sc0 >> 12) | ((sc1 >> 8) & 0x00F0) | ((sc2 >> 4) & 0x0F00) | (sc3 & 0xF000));
             float d = HalfToFloat(halfBits);
             int blockEnd = Math.Min(qk, n - b * qk);
-            for (int g = 0; g < 8 && g * 32 < blockEnd; g++)
+            int o = 0;
+            for (int ib = 0; ib < 8; ib++)
             {
-                ushort qhWord = BitConverter.ToUInt16(rawWeights.Slice(blockOff + 32 + g * 2, 2));
-                float dl = d * (2 * ((qhWord >> 12) & 7) + 1);
-                float delta = (qhWord & 0x8000) == 0 ? 0.125f : -0.125f;
-                int groupEnd = Math.Min(32, blockEnd - g * 32);
-                for (int s = 0; s < 4 && s * 8 < groupEnd; s++)
+                ushort scWord = BitConverter.ToUInt16(rawWeights.Slice(blockOff + 48 + (ib / 2) * 2, 2));
+                int shift = 6 * (ib & 1);
+                float dl1 = d * (2 * ((scWord >> (shift + 0)) & 7) + 1);
+                float dl2 = d * (2 * ((scWord >> (shift + 3)) & 7) + 1);
+                byte qh0 = rawWeights[blockOff + 32 + 2 * ib];
+                byte qh1 = rawWeights[blockOff + 32 + 2 * ib + 1];
+                int[] idx = [
+                    rawWeights[blockOff + 4 * ib + 0] | ((qh0 << 8) & 0x700),
+                    rawWeights[blockOff + 4 * ib + 1] | ((qh0 << 4) & 0x700),
+                    rawWeights[blockOff + 4 * ib + 2] | ((qh1 << 8) & 0x700),
+                    rawWeights[blockOff + 4 * ib + 3] | ((qh1 << 4) & 0x700),
+                ];
+                float[] deltas = [
+                    (qh0 & 0x08) != 0 ? -0.125f : 0.125f,
+                    (qh0 & 0x80) != 0 ? -0.125f : 0.125f,
+                    (qh1 & 0x08) != 0 ? -0.125f : 0.125f,
+                    (qh1 & 0x80) != 0 ? -0.125f : 0.125f,
+                ];
+                for (int l = 0; l < 4; l++)
                 {
-                    int extra = (qhWord >> (s * 3)) & 7;
-                    int gridIdx = rawWeights[blockOff + g * 4 + s] | (extra << 8);
-                    int subEnd = Math.Min(8, groupEnd - s * 8);
-                    for (int k = 0; k < subEnd; k++)
+                    float scale = l < 2 ? dl1 : dl2;
+                    for (int k = 0; k < 8; k++)
                     {
-                        float gv = grid[gridIdx * 8 + k];
-                        result[b * qk + g * 32 + s * 8 + k] = dl * (gv + delta);
+                        if (o < blockEnd)
+                            result[b * qk + o] = scale * (grid[idx[l] * 8 + k] + deltas[l]);
+                        o++;
                     }
                 }
             }
@@ -1479,6 +1593,82 @@ static float[] ReadF16(ReadOnlySpan<byte> rawWeights, int n)
         return result;
     }
 
+    static float[] ReadQ1_0(ReadOnlySpan<byte> rawWeights, int n)
+    {
+        const int blockBytes = 18;
+        const int qk = 128;
+        int nBlocks = (n + qk - 1) / qk;
+        float[] result = new float[n];
+        for (int b = 0; b < nBlocks; b++)
+        {
+            int blockOff = b * blockBytes;
+            float d = HalfToFloat(BitConverter.ToUInt16(rawWeights.Slice(blockOff, 2)));
+            int blockEnd = Math.Min(qk, n - b * qk);
+            for (int i = 0; i < blockEnd; i++)
+            {
+                int bit = (rawWeights[blockOff + 2 + (i >> 3)] >> (i & 7)) & 1;
+                result[b * qk + i] = bit != 0 ? d : -d;
+            }
+        }
+        return result;
+    }
+
+    static float[] ReadQ2_0(ReadOnlySpan<byte> rawWeights, int n)
+    {
+        const int blockBytes = 18;
+        const int qk = 64;
+        int nBlocks = (n + qk - 1) / qk;
+        float[] result = new float[n];
+        for (int b = 0; b < nBlocks; b++)
+        {
+            int blockOff = b * blockBytes;
+            float d = HalfToFloat(BitConverter.ToUInt16(rawWeights.Slice(blockOff, 2)));
+            int blockEnd = Math.Min(qk, n - b * qk);
+            for (int i = 0; i < blockEnd; i++)
+            {
+                int q = (rawWeights[blockOff + 2 + (i >> 2)] >> ((i & 3) * 2)) & 3;
+                result[b * qk + i] = (q - 1) * d;
+            }
+        }
+        return result;
+    }
+
+    static float[] ReadPTQ1_0(ReadOnlySpan<byte> rawWeights, int n)
+    {
+        const int blockBytes = 28;
+        const int qk = 128;
+        int nBlocks = (n + qk - 1) / qk;
+        float[] result = new float[n];
+        for (int b = 0; b < nBlocks; b++)
+        {
+            int blockOff = b * blockBytes;
+            float d = HalfToFloat(BitConverter.ToUInt16(rawWeights.Slice(blockOff + 26, 2)));
+            int blockEnd = Math.Min(qk, n - b * qk);
+            int o = 0;
+            for (int k = 0; k < 5; k++)
+                for (int m = 0; m < 16; m++)
+                {
+                    if (o < blockEnd)
+                        result[b * qk + o] = (DecodeTQ1_Digit(rawWeights[blockOff + m], k) - 1) * d;
+                    o++;
+                }
+            for (int k = 0; k < 5; k++)
+                for (int m = 0; m < 8; m++)
+                {
+                    if (o < blockEnd)
+                        result[b * qk + o] = (DecodeTQ1_Digit(rawWeights[blockOff + 16 + m], k) - 1) * d;
+                    o++;
+                }
+            for (int k = 0; k < 4; k++)
+                for (int h = 0; h < 2; h++)
+                {
+                    if (o < blockEnd)
+                        result[b * qk + o] = (DecodeTQ1_Digit(rawWeights[blockOff + 24 + h], k) - 1) * d;
+                    o++;
+                }
+        }
+        return result;
+    }
     static float[] ReadI8(ReadOnlySpan<byte> rawWeights, int n)
     {
         float[] result = new float[n];
@@ -1543,6 +1733,9 @@ static int RunVecDotMode(string inputPath)
                 QuantDType.IQ1_M => VecDotIQ1_M(input, weights, col, inFeatures),
                 QuantDType.TQ2_0 => VecDotTQ2_0(input, weights, col, inFeatures),
                 QuantDType.TQ1_0 => VecDotTQ1_0(input, weights, col, inFeatures),
+                QuantDType.Q1_0 => VecDotQ1_0(input, weights, col, inFeatures),
+                QuantDType.Q2_0 => VecDotQ2_0(input, weights, col, inFeatures),
+                QuantDType.PTQ1_0 => VecDotPTQ1_0(input, weights, col, inFeatures),
                 _ => throw new InvalidOperationException()
             };
             Console.WriteLine("{0:F9}", result);
@@ -1584,6 +1777,9 @@ QuantDType.F32 => ReadF32(weights, n),
             QuantDType.IQ1_M => ReadIQ1_M(weights, n),
             QuantDType.TQ2_0 => ReadTQ2_0(weights, n),
             QuantDType.TQ1_0 => ReadTQ1_0(weights, n),
+            QuantDType.Q1_0 => ReadQ1_0(weights, n),
+            QuantDType.Q2_0 => ReadQ2_0(weights, n),
+            QuantDType.PTQ1_0 => ReadPTQ1_0(weights, n),
             _ => throw new InvalidOperationException()
         };
 
@@ -1602,6 +1798,8 @@ QuantDType.F32 => 1,
         QuantDType.I32 => 1,
         QuantDType.IQ4_NL => 32,
         QuantDType.IQ1_S or QuantDType.IQ1_M or QuantDType.TQ1_0 or QuantDType.TQ2_0 => 256,
+        QuantDType.Q1_0 or QuantDType.PTQ1_0 => 128,
+        QuantDType.Q2_0 => 64,
         _ => dtype >= QuantDType.Q2_K ? 256 : 32
     };
 
@@ -1630,6 +1828,9 @@ QuantDType.F32 => 4,
         QuantDType.IQ1_M => 56,
         QuantDType.TQ2_0 => 66,
         QuantDType.TQ1_0 => 54,
+        QuantDType.Q1_0 => 18,
+        QuantDType.Q2_0 => 18,
+        QuantDType.PTQ1_0 => 28,
         _ => throw new ArgumentOutOfRangeException(nameof(dtype), dtype, null)
     };
 
@@ -1682,6 +1883,9 @@ QuantDType.F32 => VecDotF32(input, rawWeights, c, inFeatures),
                 QuantDType.IQ1_M => VecDotIQ1_M(input, rawWeights, c, inFeatures),
                 QuantDType.TQ2_0 => VecDotTQ2_0(input, rawWeights, c, inFeatures),
                 QuantDType.TQ1_0 => VecDotTQ1_0(input, rawWeights, c, inFeatures),
+                QuantDType.Q1_0 => VecDotQ1_0(input, rawWeights, c, inFeatures),
+                QuantDType.Q2_0 => VecDotQ2_0(input, rawWeights, c, inFeatures),
+                QuantDType.PTQ1_0 => VecDotPTQ1_0(input, rawWeights, c, inFeatures),
                 _ => throw new InvalidOperationException()
             };
             File.WriteAllText(Path.Combine(outputDir, $"ref_{dtype}_c{c}.bin"), result.ToString("F9"));
@@ -1729,6 +1933,9 @@ QuantDType.F32 => VecDotF32(input, rawWeights, c, inFeatures),
                 QuantDType.IQ1_M => ReadIQ1_M(colWeights, n),
                 QuantDType.TQ2_0 => ReadTQ2_0(colWeights, n),
                 QuantDType.TQ1_0 => ReadTQ1_0(colWeights, n),
+                QuantDType.Q1_0 => ReadQ1_0(colWeights, n),
+                QuantDType.Q2_0 => ReadQ2_0(colWeights, n),
+                QuantDType.PTQ1_0 => ReadPTQ1_0(colWeights, n),
                 _ => throw new InvalidOperationException()
             };
             File.WriteAllLines(Path.Combine(outputDir, $"refread_{dtype}_c{c}.bin"), result.Select(v => v.ToString("G9")));
@@ -1745,7 +1952,7 @@ QuantDType.F32 => VecDotF32(input, rawWeights, c, inFeatures),
         int nCols = args.Length > 3 ? int.Parse(args[3]) : 2;
         int seed = args.Length > 4 ? int.Parse(args[4]) : 42;
 
-        int[] dtypes = [0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21, 20, 23, 22, 30];
+        int[] dtypes = [0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21, 20, 23, 22, 30, 41, 42, 143];
         foreach (var dtype in dtypes)
         {
             int inFeatures = args.Length > 2 ? int.Parse(args[2]) : 4 * RefQkForType((QuantDType)dtype);

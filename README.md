@@ -527,7 +527,19 @@ Like generator builders, a custom `IKVCacheBuilder` is discovered by reflection 
 
 ### Quantization
 
-Full GGUF-style quant coverage - Q2_K through Q8_0/Q8_1/Q8_K, plus the classic block types (Q4_0/Q4_1/Q5_0/Q5_1) and several 1-bit/ternary formats (IQ1_S, IQ1_M, TQ1_0, TQ2_0) - each with scalar, SSE, AVX2, and FMA kernel variants. On Arm64 a `HardwareTier.Arm64` tier is detected (AdvSimd); Q4_K, Q6_K and Q8_0 have NEON vec-dot and matmul kernels, and every other quant key still resolves to its scalar target until its NEON kernel lands. GPU inference adds on-device dequant matmul/gather kernels for Q8_0, the classic block types, Q2_K..Q6_K, MXFP4 and the IQ families; a dtype with no device kernel (notably Q8_K) is host-routed per tensor instead of refusing the model. See [GPU acceleration](#gpu-acceleration-inference-and-training).
+Full GGUF-style quant coverage - Q2_K through Q8_0/Q8_1/Q8_K, plus the classic block types (Q4_0/Q4_1/Q5_0/Q5_1) and several 1-bit/ternary formats (Q1_0, Q2_0, IQ1_S, IQ1_M, TQ1_0, TQ2_0, PTQ1_0) - each with scalar and AVX2/FMA vec-dot/matmul kernel variants. On Arm64 a `HardwareTier.Arm64` tier is detected (AdvSimd); Q4_K, Q6_K and Q8_0 have NEON vec-dot and matmul kernels, and every other quant key still resolves to its scalar target until its NEON kernel lands. GPU inference adds on-device dequant matmul/gather kernels for Q8_0, the classic block types, Q2_K..Q6_K, MXFP4 and the IQ families; a dtype with no device kernel (notably Q8_K and the 1-bit/ternary family) is host-routed per tensor instead of refusing the model. See [GPU acceleration](#gpu-acceleration-inference-and-training).
+
+### Looped transformers and recurrent depth
+
+Ouro and Nanbeige GGUFs (`general.architecture` = `ouro` / `nanbeige`)
+represent a physical decoder stack applied `{arch}.num_loops` times with shared
+weights and an independent KV-cache slot per loop/layer pair. SharpMind reads
+the loop count and Nanbeige's `skip_loop_final_norm` flag, maps the post-attention
+and post-FFN sandwich norms onto the existing post-norm blocks, and applies the
+shared final norm between loops. `ModelConfig.NumLogicalLayers` is the runtime
+cache count; `NumLayers` remains the physical block count. Looped inference is
+CPU-only in this pass: streaming weight loading, GPU inference and training
+report a clear unsupported-model message.
 
 ---
 

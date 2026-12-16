@@ -51,6 +51,8 @@ public static class GgufTypeMap
         [35] = QuantDType.TQ2_0,
         [39] = QuantDType.MXFP4,
         [41] = QuantDType.Q1_0,
+        [42] = QuantDType.Q2_0,
+        [143] = QuantDType.PTQ1_0,
     };
 
     private static readonly Dictionary<QuantDType, uint> ByDtype = Supported.ToDictionary(p => p.Value, p => p.Key);
@@ -70,7 +72,8 @@ public static class GgufTypeMap
         [31] = "Q4_0_4_4", [32] = "Q4_0_4_8", [33] = "Q4_0_8_8",
         [34] = "TQ1_0", [35] = "TQ2_0",
         [36] = "IQ4_NL_4_4", [37] = "IQ4_NL_4_8", [38] = "IQ4_NL_8_8",
-        [39] = "MXFP4", [40] = "NVFP4", [41] = "Q1_0",
+        [39] = "MXFP4", [40] = "NVFP4", [41] = "Q1_0", [42] = "Q2_0", [43] = "F8_E4M3",
+        [143] = "PTQ1_0",
     };
 
     /// <summary>

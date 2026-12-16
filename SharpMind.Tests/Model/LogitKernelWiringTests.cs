@@ -45,18 +45,14 @@ public class LogitKernelWiringTests
     /// <summary>
     /// Pins the specific regression: a vectorised-tier key must never resolve to
     /// a scalar kernel. Table equality alone would still pass if both tables
-    /// were downgraded together.
-    ///
-    /// The grid-based formats (IQ1_S, IQ1_M, TQ1_0, IQ2_XXS, IQ2_XS, IQ3_XXS)
-    /// have no vector kernel yet — the grid lookup is a gather — so their
-    /// tier keys deliberately resolve to the scalar implementation, exactly as
-    /// they do in <see cref="SharpMind.Core.Quantization.QuantizationOps"/>.
+    /// were downgraded together. IQ2/IQ3 grid formats still resolve to their
+    /// scalar kernels; the 1-bit IQ1/TQ/Q1/Q2/PTQ formats have AVX2/FMA paths.
     /// </summary>
     [Fact]
     public void FmaAndAvx2KeysNeverResolveToScalarKernels()
     {
         string[] scalarOnly =
-            ["iq1_s_", "iq1_m_", "tq1_0_", "iq2_xxs_", "iq2_xs_", "iq3_xxs_", "iq2_s_", "iq3_s_"];
+            ["iq2_xxs_", "iq2_xs_", "iq3_xxs_", "iq2_s_", "iq3_s_"];
 
         var logit = typeof(LogitOps)
             .GetMethod(nameof(LogitOps.ProjectFn), BindingFlags.Public | BindingFlags.Instance)!

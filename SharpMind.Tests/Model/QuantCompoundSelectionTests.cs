@@ -32,6 +32,7 @@ public class QuantCompoundSelectionTests
         QuantDType.IQ2_XXS, QuantDType.IQ2_XS, QuantDType.IQ3_XXS,
         QuantDType.IQ2_S, QuantDType.IQ3_S,
         QuantDType.IQ1_S, QuantDType.IQ1_M, QuantDType.Q1_0,
+        QuantDType.Q2_0, QuantDType.PTQ1_0,
         QuantDType.TQ1_0, QuantDType.TQ2_0,
     ];
 
@@ -105,9 +106,6 @@ public class QuantCompoundSelectionTests
     }
 
     [Theory]
-    [InlineData(QuantDType.IQ1_S)]
-    [InlineData(QuantDType.IQ1_M)]
-    [InlineData(QuantDType.TQ1_0)]
     [InlineData(QuantDType.IQ2_XXS)]
     [InlineData(QuantDType.IQ2_XS)]
     [InlineData(QuantDType.IQ3_XXS)]
@@ -115,9 +113,9 @@ public class QuantCompoundSelectionTests
     [InlineData(QuantDType.IQ3_S)]
     public void GridDtypes_ResolveToTheirScalarKernel(QuantDType dtype)
     {
-        // No vector kernel exists for the grid formats yet; what matters is that
-        // they name their own kernel instead of borrowing F32's, and that the
-        // name is the one QuantizationOps registers.
+        // No vector kernel exists for the IQ2/IQ3 grid formats yet; what matters
+        // is that they name their own kernel instead of borrowing F32's, and
+        // that the name is the one QuantizationOps registers.
         string compound = QuantHelper.GetCompound(dtype, ScalarMapping());
         Assert.StartsWith(QuantHelper.DtypeToCompound(dtype) + "_", compound);
         Assert.EndsWith("_scalar", compound);

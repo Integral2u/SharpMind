@@ -30,8 +30,40 @@ public sealed record ModelConfig
     /// <summary>Token embedding and hidden state dimension.</summary>
     public int HiddenDim { get; init; }
 
-    /// <summary>Number of transformer blocks.</summary>
+    /// <summary>Number of physical transformer blocks.</summary>
     public int NumLayers { get; init; }
+
+    /// <summary>
+    /// Number of times the physical decoder stack is repeated (Ouro / Nanbeige
+    /// looped models). The weights of every physical layer are shared across
+    /// loops; each loop/layer pair still owns its own KV-cache slot. 1 for
+    /// ordinary models.
+    /// </summary>
+    public int NumLoops { get; init; } = 1;
+
+    /// <summary>
+    /// Nanbeige's <c>{arch}.skip_loop_final_norm</c>: when true the shared
+    /// output norm is only applied after the final loop. Ouro and default
+    /// Nanbeige apply it at the end of every loop.
+    /// </summary>
+    public bool SkipLoopFinalNorm { get; init; }
+
+    /// <summary>True when the model repeats its physical decoder stack.</summary>
+    public bool IsLooped => NumLoops > 1;
+
+    /// <summary>
+    /// Number of runtime (logical) layer slots: physical layers multiplied by
+    /// loop count. KV caches are allocated per logical layer.
+    /// </summary>
+    public int NumLogicalLayers => checked(NumLayers * NumLoops);
+
+    /// <summary>Maps a logical layer slot to the physical block whose weights it runs.</summary>
+    public int PhysicalLayerIndex(int logicalLayer)
+    {
+        if ((uint)logicalLayer >= (uint)NumLogicalLayers)
+            throw new ArgumentOutOfRangeException(nameof(logicalLayer));
+        return logicalLayer % NumLayers;
+    }
 
     /// <summary>Number of query attention heads.</summary>
     public int NumHeads { get; init; }
@@ -698,6 +730,14 @@ public sealed record ModelConfig
 
     public void Validate()
     {
+        if (NumLoops < 1)
+            throw new InvalidOperationException($"NumLoops must be >= 1 (was {NumLoops}).");
+        if ((long)NumLayers * NumLoops > int.MaxValue)
+            throw new InvalidOperationException(
+                $"NumLayers ({NumLayers}) x NumLoops ({NumLoops}) exceeds the supported layer count.");
+        if (NextnPredictLayers > 0 && NumLoops > 1)
+            throw new InvalidOperationException(
+                "Looped models (NumLoops > 1) with MTP draft layers (NextnPredictLayers > 0) are not supported.");
         if (NextnPredictLayers < 0)
             throw new InvalidOperationException($"NextnPredictLayers must be >= 0 (was {NextnPredictLayers}).");
         if (NextnPredictLayers >= NumLayers)
@@ -845,7 +885,7 @@ public sealed record ModelConfig
 
         // Bytes per token position in one layer: keys + values, each float32
         long bytesPerPosition = (long)config.NumKvHeads * hd * sizeof(float) * 2;
-        long perLayer = bytesPerPosition * config.NumLayers * rows;
+        long perLayer = bytesPerPosition * config.NumLogicalLayers * rows;
         long totalBytes = perLayer * effectiveLen;
 
         // Use at most 40% of available memory for KV cache (leaves room for
