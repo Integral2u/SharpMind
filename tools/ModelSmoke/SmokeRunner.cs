@@ -6,6 +6,8 @@ using SharpMind.Core;
 using SharpMind.Core.Quantization;
 using SharpMind.Core.Tensors;
 using SharpMind.Inference;
+using SharpMind.Inference.Chat;
+using SharpMind.Inference.Chat.PromptFormatters;
 using SharpMind.Model;
 using SharpMind.Model.Asr;
 using SharpMind.Model.Audio;
@@ -339,9 +341,18 @@ internal sealed class SmokeRunner
         string modelPath = _paths.Model(test.Model);
         using var loaded = LoadBackbone(modelPath, quantizedResident: true);
         string prompt = test.Text ?? throw new InvalidDataException($"case '{test.Name}' needs text");
+        bool addBos = ModelMetaData.ResolveAddBos(loaded.Meta, loaded.Tokenizer.UseSentencePieceMerge);
+
+        IChatPromptFormatter? formatter = test.Chat
+            ? ChatPromptFormatterFactory.Create(loaded.Meta, loaded.Tokenizer)
+            : null;
+        if (formatter is not null)
+            prompt = formatter.Format([ChatMessage.User(prompt)], loaded.Tokenizer, addBos);
 
         var generator = new StandardGenerator<KVCacherBuilder>(
-            loaded.Model, loaded.Tokenizer, addBos: true, addEos: false,
+            loaded.Model, loaded.Tokenizer,
+            addBos: formatter is null && addBos,
+            addEos: false,
             seed: test.Seed ?? 1234, maxCacheLen: 2048);
 
         var output = new StringBuilder();
@@ -349,6 +360,7 @@ internal sealed class SmokeRunner
         {
             MaxNewTokens = test.MaxTokens,
             StopTokenIds = loaded.Tokenizer.GetEndOfGenerationIds(),
+            StopStrings = formatter?.DefaultStopStrings ?? [],
             RepetitionPenalty = 1.0f,
             Stream = false,
         };
@@ -377,7 +389,7 @@ internal sealed class SmokeRunner
     private static LoadedModel LoadBackbone(string path, bool quantizedResident = false)
     {
         var helper = ModelFormatHelpers.GetModelMetaHelperFor(ModelFormat.Gguf);
-        helper.Load(path, null, out _, out ModelConfig config, out Tokenizer? tokenizer);
+        helper.Load(path, null, out ModelMetaData meta, out ModelConfig config, out Tokenizer? tokenizer);
         if (tokenizer is null) throw new InvalidOperationException($"no tokenizer in {path}");
 
         SharpMindConfig sharp = config.ForModel();
@@ -389,7 +401,7 @@ internal sealed class SmokeRunner
         {
             weights.InitializeWeights();
             Transformer model = ModelFactory.CreateTransformer(weights, sharp, mapping);
-            return new LoadedModel(weights, model, tokenizer, config);
+            return new LoadedModel(weights, model, tokenizer, config, meta);
         }
         catch
         {
@@ -402,17 +414,19 @@ internal sealed class SmokeRunner
     {
         private readonly TransformerWeights _weights;
 
-        public LoadedModel(TransformerWeights weights, Transformer model, Tokenizer tokenizer, ModelConfig config)
+        public LoadedModel(TransformerWeights weights, Transformer model, Tokenizer tokenizer, ModelConfig config, ModelMetaData meta)
         {
             _weights = weights;
             Model = model;
             Tokenizer = tokenizer;
             Config = config;
+            Meta = meta;
         }
 
         public Transformer Model { get; }
         public Tokenizer Tokenizer { get; }
         public ModelConfig Config { get; }
+        public ModelMetaData Meta { get; }
 
         public void Dispose()
         {

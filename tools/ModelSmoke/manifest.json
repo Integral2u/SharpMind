@@ -153,6 +153,56 @@
       "text": "The capital of France is",
       "maxTokens": 12,
       "expect": ["paris"]
+    },
+    {
+      "name": "qwen3-q8-chat",
+      "kind": "text",
+      "model": "Qwen3-0.6B-Q8_0.gguf",
+      "chat": true,
+      "text": "What is the capital of France?",
+      "maxTokens": 32,
+      "expect": ["paris"]
+    },
+    {
+      "name": "qwen3-iq3xxs-chat",
+      "kind": "text",
+      "model": "Qwen3-0.6B-UD-IQ3_XXS.gguf",
+      "chat": true,
+      "text": "What is the capital of France?",
+      "maxTokens": 32,
+      "expect": ["paris"]
+    },
+    {
+      "name": "qwen3-iq1m-chat",
+      "kind": "text",
+      "model": "Qwen3-0.6B-UD-IQ1_M.gguf",
+      "chat": true,
+      "text": "What is the capital of France?",
+      "maxTokens": 16
+    },
+    {
+      "name": "qwen35-q1_0-chat",
+      "kind": "text",
+      "model": "Qwen3.5-0.8B-Q1_0.gguf",
+      "chat": true,
+      "text": "What is the capital of France?",
+      "maxTokens": 16
+    },
+    {
+      "name": "ouro-1.4b-text",
+      "kind": "text",
+      "model": "Ouro-1.4B-Q4_K_M.gguf",
+      "text": "The capital of France is",
+      "maxTokens": 8,
+      "expect": ["paris"]
+    },
+    {
+      "name": "nanbeige-4.2-text",
+      "kind": "text",
+      "model": "Nanbeige4.2-3B-Q4_K_M.gguf",
+      "text": "The capital of France is",
+      "maxTokens": 8,
+      "expect": ["paris"]
     }
   ]
 }

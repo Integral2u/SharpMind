@@ -27,6 +27,9 @@ internal sealed class SmokeCase
     /// <summary>TTS input text, or the chat prompt for a text case.</summary>
     public string? Text { get; set; }
 
+    /// <summary>For a text case, render <see cref="Text"/> through the model's chat template.</summary>
+    public bool Chat { get; set; }
+
     /// <summary>Language phrase passed to the runtime (ASR locale or TTS language).</summary>
     public string Language { get; set; } = "en-US";
 
