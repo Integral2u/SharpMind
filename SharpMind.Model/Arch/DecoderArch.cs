@@ -46,7 +46,7 @@ public sealed class DecoderArch : IArchitecture
             throw new ArgumentException("DecoderArch requires at least one block.", nameof(blocks));
     }
 
-    public int NumLayers => _blocks.Length * Math.Max(1, _config?.NumLoops ?? 1);
+    public int NumLayers => _config?.NumLogicalLayers ?? _blocks.Length;
     public TransformerBlock[] Blocks => _blocks;
 
     /// <summary>
@@ -147,19 +147,19 @@ public sealed class DecoderArch : IArchitecture
         ThrowIfDisposed();
 
         int physCount = _blocks.Length;
-        int loops = Math.Max(1, _config?.NumLoops ?? 1);
-        int logicalCount = physCount * loops;
-        if (loops > 1 && caches is { Length: > 0 } && caches.Length < logicalCount)
+        bool isLooped = _config?.IsLooped ?? false;
+        int logicalCount = _config?.NumLogicalLayers ?? physCount;
+        if (isLooped && caches is { Length: > 0 } && caches.Length < logicalCount)
             throw new ArgumentException(
-                $"Looped model needs {logicalCount} KV cache slots ({physCount} layers x {loops} loops); got {caches.Length}.",
+                $"Looped model needs {logicalCount} KV cache slots for {physCount} physical layers; got {caches.Length}.",
                 nameof(caches));
 
         var current = hiddenStates;
-        bool rewindScratch = loops > 1 && workspace is not null;
+        bool rewindScratch = isLooped && workspace is not null;
 
         for (int il = 0; il < logicalCount; il++)
         {
-            int phys = loops > 1 ? il % physCount : il;
+            int phys = _config is not null ? _config.PhysicalLayerIndex(il) : il;
 
             if (SkipLayers?.Contains(il) != true)
             {
@@ -171,38 +171,46 @@ public sealed class DecoderArch : IArchitecture
                     ?? (_slidingWindowSize > 0 ? _slidingWindowSize : 0);
                 // KV-sharing layers (gemma4) read another layer's cache instead of
                 // their own; the source layer keeps the same attention geometry, so
-                // the head dims line up. In a looped model a shared source maps to
-                // the same loop's logical slot.
+                // the head dims line up. In a whole-stack looped model a shared
+                // source maps to the same loop's logical slot.
                 IKVCache? layerCache = null;
                 if (caches is { Length: > 0 })
                 {
                     int cacheIndex = il;
                     if (_config is not null && _config.HasSharedKv)
                     {
+                        if (_config.HasPartialLoop)
+                            throw new NotSupportedException(
+                                "KV-sharing across a partial loop interval is not supported.");
                         int sourcePhys = _config.KvSourceLayer(phys);
-                        cacheIndex = (il / physCount) * physCount + sourcePhys;
+                        cacheIndex = isLooped
+                            ? (il / physCount) * physCount + sourcePhys
+                            : sourcePhys;
                     }
                     if ((uint)cacheIndex < (uint)caches.Length)
                         layerCache = caches[cacheIndex];
                 }
                 var next = _blocks[phys].Forward(current, layerCache, positionOffset, causal: true, workspace: workspace, windowSize: layerWindow, perLayerInputs: perLayerInputs);
 
-                // A repeated block mutates the residual stream in place and returns
-                // the same tensor, so its temporary workspace slices are dead once
-                // the call returns. Rewind them so loops reuse one layer's scratch
-                // instead of sizing the workspace for every logical layer.
-                if (rewindScratch && ReferenceEquals(next, current))
+                // Block scratch is dead once Forward returns: ordinary blocks
+                // mutate the residual in place, while mHC blocks may expand or
+                // reduce the residual into a fresh tensor. Rewind so loops reuse
+                // one layer's workspace instead of sizing for every logical layer.
+                if (rewindScratch)
                     workspace!.Restore(scratchOffset);
 
-                if (il > 0 && !ReferenceEquals(current, hiddenStates))
+                if (!ReferenceEquals(next, current) &&
+                    !ReferenceEquals(current, hiddenStates) && il > 0)
                     current.Dispose();
 
                 current = next;
             }
 
-            // Ouro / Nanbeige: apply the shared output norm after every loop
-            // except the final one, which Transformer's usual final norm covers.
-            if (loops > 1 && !(_config?.SkipLoopFinalNorm ?? false) &&
+            // Ouro / Nanbeige: apply the shared output norm after every full-stack
+            // loop except the final one, which Transformer's usual final norm covers.
+            // Partial loops such as SenseNova-Loop apply it only after all visits.
+            if (isLooped && _config is not null && _config.IsWholeStackLoop &&
+                !_config.SkipLoopFinalNorm &&
                 (il + 1) % physCount == 0 && il + 1 < logicalCount)
             {
                 var loopNorm = LoopNorm

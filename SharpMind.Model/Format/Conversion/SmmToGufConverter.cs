@@ -42,6 +42,10 @@ public static class SmmToGufConverter
         var meta = SmmLoader.LoadMeta(smmPath);
         var config = SmmLoader.LoadConfig(meta)
             ?? throw new InvalidDataException("SMM is missing its model config (smm.config_json).");
+        if (config.HasPartialLoop || config.HasMhc)
+            throw new NotSupportedException(
+                "SMM -> GGUF export does not support partial-loop or mHC architectures " +
+                "(SenseNova-Loop); keep the source GGUF instead.");
         var tokenizer = SmmLoader.LoadTokenizerFromMeta(meta);
 
         var kv = BuildKvPairs(meta, config, tokenizer);

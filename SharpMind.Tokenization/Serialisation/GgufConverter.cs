@@ -196,7 +196,7 @@ public static class GgufConverter
         // Llama 1/2 uses SentencePiece (no merges array); Llama 3+ uses tiktoken (has merges)
         bool hasMerges = merges is { Length: > 0 };
 
-        if (arch.StartsWith("qwen35"))
+        if (arch.StartsWith("qwen35") || arch == "sensenova_loop")
             return new Cl100kPreTokeniser(Cl100kVariant.Qwen35);
         if (arch.StartsWith("zonos3"))
             return new SuperBpePreTokeniser();
@@ -225,7 +225,7 @@ public static class GgufConverter
     {
         "qwen2" or "deepseek-r1-qwen" or "kormo" or "f2llmv2" or "stablelm2" or "hunyuan" or "solar-open"
             => new Cl100kPreTokeniser(Cl100kVariant.Qwen2),
-        "qwen35" => new Cl100kPreTokeniser(Cl100kVariant.Qwen35),
+        "qwen35" or "sensenova_loop" => new Cl100kPreTokeniser(Cl100kVariant.Qwen35),
         "zonos3" => new SuperBpePreTokeniser(),
         "llama3" or "llama-v3" or "llama-bpe" or "falcon3" or "falcon-h1" or "pixtral" or "midm-2.0"
             or "lfm2" or "jina-v5-nano"

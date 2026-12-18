@@ -208,6 +208,10 @@ public static class ModelFactory
                 SsmA = recurrent ? new Tensor<float>(config.SsmTimeStepRank) : null,
                 SsmDt = recurrent ? new Tensor<float>(config.SsmTimeStepRank) : null,
                 SsmNorm = recurrent ? new Tensor<float>(config.SsmValueHeadDim) : null,
+                MhcAttnW = config.IsMhcLayer(i) ? new Tensor<float>(config.MhcInputDim, config.MhcOutputDim) : null,
+                MhcAttnB = config.IsMhcLayer(i) ? new Tensor<float>(config.MhcOutputDim) : null,
+                MhcFfnW = config.IsMhcLayer(i) ? new Tensor<float>(config.MhcInputDim, config.MhcOutputDim) : null,
+                MhcFfnB = config.IsMhcLayer(i) ? new Tensor<float>(config.MhcOutputDim) : null,
                 // LFM3 per-head attention gate: a 2D float tensor that the loader fills.
                 // Streaming used to leave this null, so the gate layer fell back to a
                 // one-column placeholder and the first forward threw.
@@ -303,6 +307,14 @@ public static class ModelFactory
             if (config.HeadGatedAttention)
             {
                 block.AttnGate = new Tensor<float>(config.HiddenDim, config.NumHeads);
+            }
+
+            if (config.IsMhcLayer(i))
+            {
+                block.MhcAttnW = new Tensor<float>(config.MhcInputDim, config.MhcOutputDim);
+                block.MhcAttnB = new Tensor<float>(config.MhcOutputDim);
+                block.MhcFfnW = new Tensor<float>(config.MhcInputDim, config.MhcOutputDim);
+                block.MhcFfnB = new Tensor<float>(config.MhcOutputDim);
             }
 
             blocks[i] = block;
@@ -439,6 +451,9 @@ public static class ModelFactory
     {
         var config = weights.Config;
         if (config.NextnPredictLayers <= 0) return null;
+        if (config.IsLooped)
+            throw new NotSupportedException(
+                "Looped models with MTP draft layers are not supported.");
         if (config.NextnPredictLayers > 1)
             throw new NotSupportedException(
                 $"Only one MTP block is supported; the file declares {config.NextnPredictLayers}.");
@@ -590,6 +605,8 @@ public static class ModelFactory
         {
             var deltaNet = new DeltaNetLayer(weights.Config, qOps, blockWeights, layerMapping);
             deltaNet.SetWeights(blockWeights);
+            if (weights.Config.IsMhcLayer(layerIdx))
+                return BuildMhcBlock(layerIdx, weights.Config, attention: null, deltaNet, ffn, norm1, norm2, blockWeights);
             bool deltaPostNorm = weights.Config.PostNormResidual;
             return useHooks
                 ? new HookedTransformerBlock(layerIdx, null, ffn, norm1, norm2, postAttnNorm, postFfnNorm, null, deltaPostNorm, perLayer, blockWeights.OutScale, deltaNet)
@@ -603,11 +620,33 @@ public static class ModelFactory
         var attn = Activator.CreateInstance(t, weights.Config, blockWeights, layerMapping) as AttentionLayer;
         ArgumentNullException.ThrowIfNull(attn);
         attn.SetWeights(blockWeights);
+        if (weights.Config.IsMhcLayer(layerIdx))
+            return BuildMhcBlock(layerIdx, weights.Config, attn, deltaNet: null, ffn, norm1, norm2, blockWeights);
 
         bool postNormResidual = weights.Config.PostNormResidual;
         return useHooks
             ? new HookedTransformerBlock(layerIdx, attn, ffn, norm1, norm2, postAttnNorm, postFfnNorm, postNormResidual: postNormResidual, perLayer: perLayer, outScale: blockWeights.OutScale)
             : new UnhookedTransformerBlock(layerIdx, attn, ffn, norm1, norm2, postAttnNorm, postFfnNorm, postNormResidual: postNormResidual, perLayer: perLayer, outScale: blockWeights.OutScale);
+    }
+
+    private static MhcTransformerBlock BuildMhcBlock(
+        int layerIdx,
+        ModelConfig config,
+        AttentionLayer? attention,
+        DeltaNetLayer? deltaNet,
+        FfnLayer ffn,
+        NormLayer norm1,
+        NormLayer norm2,
+        TransformerWeights.BlockWeights blockWeights)
+    {
+        var mhcAttn = new MhcRouter(config, blockWeights.MhcAttnW, blockWeights.MhcAttnB, "hc_attn_fn");
+        var mhcFfn = new MhcRouter(config, blockWeights.MhcFfnW, blockWeights.MhcFfnB, "hc_ffn_fn");
+        return new MhcTransformerBlock(
+            layerIdx, attention, deltaNet, ffn, norm1, norm2,
+            mhcAttn, mhcFfn,
+            config.HiddenDim, config.MhcStreams,
+            isStart: layerIdx == config.MhcStart,
+            isEnd: layerIdx == config.MhcEnd - 1);
     }
 
     private static FfnLayer BuildFfn(

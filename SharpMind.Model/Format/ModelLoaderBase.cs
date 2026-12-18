@@ -385,6 +385,15 @@ public abstract class ModelLoaderBase(
         if (targetOffset >= stream.Length) return;
         stream.Position = targetOffset;
 
+        // SenseNova-Loop / newer Qwen3.5 GDN converters fuse QKV+gate and
+        // beta+alpha along the output axis. Split the rows before the normal
+        // raw/float routing so the existing DeltaNet path sees both halves.
+        if (block != null && rawField is "RawWqkvGateFused" or "RawWBetaAlphaFused")
+        {
+            LoadFusedGdnTensor(weights, info, stream, block, rawField);
+            return;
+        }
+
         // Fused QKV (e.g. Phi-3: "blk.N.attn_qkv.weight" → [out, 3*in]): split
         // into separate Q/K/V byte buffers so each InferenceLinearLayer gets the
         // exact [out, in] chunk its size guard expects. The three parts sit back
@@ -672,6 +681,109 @@ public abstract class ModelLoaderBase(
         }
         using var fileReader = new BinaryReader(stream, System.Text.Encoding.UTF8, leaveOpen: true);
         ReadTensorInto(fileReader, dtype, shape, destination);
+    }
+
+    /// <summary>
+    /// Splits a fused Qwen3.5/SenseNova GDN projection along its output rows.
+    /// <c>attn_qkv_gate.weight</c> is <c>[attn_qkv; attn_gate]</c> (convDim rows
+    /// then valueDim rows); <c>ssm_beta_alpha.weight</c> is <c>[ssm_beta;
+    /// ssm_alpha]</c> (rank rows each). Raw bytes are split at row boundaries so
+    /// the quantized path stays block-aligned, and the float path dequantizes
+    /// each half into the existing DeltaNet target tensors.
+    /// </summary>
+    private void LoadFusedGdnTensor(
+        TransformerWeights weights, TensorInfo info, Stream stream,
+        TransformerWeights.BlockWeights block, string rawField)
+    {
+        if (info.Shape.Length != 2)
+            throw new InvalidDataException(
+                $"Fused GDN tensor '{info.Name}' must be rank 2, got rank {info.Shape.Length}.");
+        int inputDim = info.Shape[0];
+        int totalOut = info.Shape[1];
+        long rawSize = RawByteCount(info);
+        if (inputDim <= 0 || totalOut <= 0 || rawSize <= 0 || rawSize % totalOut != 0)
+            throw new InvalidDataException(
+                $"Fused GDN tensor '{info.Name}' has an invalid shape [{inputDim}, {totalOut}] or byte count {rawSize}.");
+        int rowBytes = TensorLoadHelper.CheckedInt(rawSize / totalOut, "fused GDN row bytes");
+        var cfg = weights.Config;
+        bool isQkvGate = rawField == "RawWqkvGateFused";
+        int expectedOut = isQkvGate
+            ? checked(cfg.SsmConvDim + cfg.SsmValueDim)
+            : checked(2 * cfg.SsmTimeStepRank);
+        if (inputDim != cfg.HiddenDim || totalOut != expectedOut)
+            throw new InvalidDataException(
+                $"Fused GDN tensor '{info.Name}' has shape [{inputDim}, {totalOut}], expected " +
+                $"[{cfg.HiddenDim}, {expectedOut}] from the model metadata.");
+
+        long baseOffset = stream.Position;
+        if (isQkvGate)
+        {
+            int qkvOut = cfg.SsmConvDim;
+            int gateOut = cfg.SsmValueDim;
+            int qkvBytes = checked(qkvOut * rowBytes);
+            int gateBytes = checked(gateOut * rowBytes);
+            byte[] qkvRaw = weights.AllocateRawBuffer(qkvBytes);
+            stream.ReadExactly(qkvRaw);
+            byte[] gateRaw = weights.AllocateRawBuffer(gateBytes);
+            stream.ReadExactly(gateRaw);
+
+            block.RawWqkvFull = qkvRaw;
+            block.QuantDtypeWqkv = info.Dtype;
+            block.RawWGate = gateRaw;
+            block.QuantDtypeWGate = info.Dtype;
+            SetTensorMeta(block, "RawWqkvFull", baseOffset, qkvBytes, info.Dtype);
+            SetTensorMeta(block, "RawWGate", baseOffset + qkvBytes, gateBytes, info.Dtype);
+
+            if (block.Wqkv is not null)
+                FillTransposedFusedPart(qkvRaw, info.Dtype, inputDim, qkvOut, block.Wqkv, info.Name + " (attn_qkv)");
+            if (block.WGate is not null)
+                FillTransposedFusedPart(gateRaw, info.Dtype, inputDim, gateOut, block.WGate, info.Name + " (attn_gate)");
+        }
+        else
+        {
+            int rank = cfg.SsmTimeStepRank;
+            int betaBytes = checked(rank * rowBytes);
+            int alphaBytes = checked(rank * rowBytes);
+            byte[] betaRaw = weights.AllocateRawBuffer(betaBytes);
+            stream.ReadExactly(betaRaw);
+            byte[] alphaRaw = weights.AllocateRawBuffer(alphaBytes);
+            stream.ReadExactly(alphaRaw);
+
+            block.RawWBeta = betaRaw;
+            block.QuantDtypeWBeta = info.Dtype;
+            block.RawWAlpha = alphaRaw;
+            block.QuantDtypeWAlpha = info.Dtype;
+            SetTensorMeta(block, "RawWBeta", baseOffset, betaBytes, info.Dtype);
+            SetTensorMeta(block, "RawWAlpha", baseOffset + betaBytes, alphaBytes, info.Dtype);
+
+            var betaTarget = block.WBeta ??= new Tensor<float>(inputDim, rank);
+            var alphaTarget = block.WAlpha ??= new Tensor<float>(inputDim, rank);
+            FillTransposedFusedPart(betaRaw, info.Dtype, inputDim, rank, betaTarget, info.Name + " (ssm_beta)");
+            FillTransposedFusedPart(alphaRaw, info.Dtype, inputDim, rank, alphaTarget, info.Name + " (ssm_alpha)");
+        }
+    }
+
+    private void FillTransposedFusedPart(
+        byte[] rawBytes, QuantDType dtype, int inputDim, int outputDim,
+        Tensor<float> target, string label)
+    {
+        int count = checked(inputDim * outputDim);
+        if (target.Shape.Rank != 2 || target.Shape[0] != inputDim || target.Shape[1] != outputDim)
+            throw new InvalidDataException(
+                $"Fused tensor part {label} has target shape [{target.Shape[0]}, {target.Shape[1]}] " +
+                $"but expected [{inputDim}, {outputDim}].");
+        float[] buffer = MemoryHelpers.RentArray<float>(count);
+        try
+        {
+            ReadTensorFloats(rawBytes, Stream.Null, dtype, [inputDim, outputDim], buffer.AsSpan(0, count));
+            for (int i = 0; i < inputDim; i++)
+                for (int o = 0; o < outputDim; o++)
+                    target.Data[i * outputDim + o] = buffer[o * inputDim + i];
+        }
+        finally
+        {
+            MemoryHelpers.ReturnArray(buffer);
+        }
     }
 
     private void ReadTensorInto(BinaryReader stream, QuantDType dtype, int[] shape, Span<float> destination)

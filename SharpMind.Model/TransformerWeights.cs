@@ -300,7 +300,10 @@ public abstract class TransformerWeights : IDisposable
             return (PerLayerProjNormW ??= new Tensor<float>(Config.PerLayerEmbdDim), null, null);
 
         var match = RegexGenerated.LayerIndexDotNDot.Match(name);
-        if (match.Success && int.TryParse(match.Groups[1].Value, out int bIdx) && bIdx < Blocks.Length)
+        int bIdx = -2;
+        if (match.Success && int.TryParse(match.Groups[1].Value, out int storedIdx))
+            bIdx = Config.MapStoredLayerIndexToPhysical(storedIdx);
+        if (bIdx >= 0 && bIdx < Blocks.Length)
         {
             var block = Blocks[bIdx];
             // A leading dense block in a routed file has no router and no expert
@@ -308,11 +311,19 @@ public abstract class TransformerWeights : IDisposable
             // branch below keys off this, not off IsMoE alone.
             bool moeLayer = IsMoE && !Config.IsDenseFfnLayer(bIdx);
 
+            // SenseNova-Loop mHC routers: F32-only block tensors loaded through
+            // ResolveFloatTarget (weight [streams*hidden, routerOut], bias [routerOut]).
+            if (name.Contains("hc_attn_fn", StringComparison.OrdinalIgnoreCase) ||
+                name.Contains("hc_ffn_fn", StringComparison.OrdinalIgnoreCase))
+                return (null, block, null);
+
             // Qwen3.5 Gated DeltaNet tensors. These must be matched before the
             // generic attention/FFN branches: "attn_qkv" contains "attn_q", and
-            // "ssm_alpha" contains "ssm_a".
+            // "ssm_alpha" contains "ssm_a". Newer converters fuse QKV+gate and
+            // beta+alpha into two tensors; ModelLoaderBase splits those rows.
             if (Config.IsRecurrentLayer(bIdx))
             {
+                if (name.Contains("ssm_beta_alpha", StringComparison.OrdinalIgnoreCase)) return (null, block, "RawWBetaAlphaFused");
                 if (name.Contains("ssm_alpha", StringComparison.OrdinalIgnoreCase)) return (null, block, "RawWAlpha");
                 if (name.Contains("ssm_beta", StringComparison.OrdinalIgnoreCase)) return (null, block, "RawWBeta");
                 if (name.Contains("ssm_out", StringComparison.OrdinalIgnoreCase)) return (null, block, "RawWOut");
@@ -320,6 +331,7 @@ public abstract class TransformerWeights : IDisposable
                 if (name.Contains("ssm_dt", StringComparison.OrdinalIgnoreCase)) return (null, block, null);
                 if (name.Contains("ssm_norm", StringComparison.OrdinalIgnoreCase)) return (null, block, null);
                 if (name.Contains("ssm_a", StringComparison.OrdinalIgnoreCase)) return (null, block, null);
+                if (name.Contains("attn_qkv_gate", StringComparison.OrdinalIgnoreCase)) return (null, block, "RawWqkvGateFused");
                 if (name.Contains("attn_qkv", StringComparison.OrdinalIgnoreCase)) return (null, block, "RawWqkvFull");
                 if (name.Contains("attn_gate", StringComparison.OrdinalIgnoreCase)) return (null, block, "RawWGate");
             }
@@ -491,13 +503,35 @@ public abstract class TransformerWeights : IDisposable
         if (name.Equals("output.weight", StringComparison.OrdinalIgnoreCase) || name.Equals("lm_head.weight", StringComparison.OrdinalIgnoreCase)) return LmHeadWeight;
 
         var match = RegexGenerated.LayerIndexDotNDot.Match(name);
-        if (match.Success && int.TryParse(match.Groups[1].Value, out int bIdx) && bIdx < Blocks.Length)
+        int bIdx = -2;
+        if (match.Success && int.TryParse(match.Groups[1].Value, out int storedIdx))
+            bIdx = Config.MapStoredLayerIndexToPhysical(storedIdx);
+        if (bIdx >= 0 && bIdx < Blocks.Length)
         {
             var b = Blocks[bIdx];
             // A leading dense block in a routed file has no router and no expert
             // planes: its ffn_* tensors are the ordinary gated FFN. Every MoE
             // branch below keys off this, not off IsMoE alone.
             bool moeLayer = IsMoE && !Config.IsDenseFfnLayer(bIdx);
+
+            // SenseNova-Loop mHC routers (F32, one per attention/FFN sublayer).
+            if (name.Contains("hc_attn_fn", StringComparison.OrdinalIgnoreCase) ||
+                name.Contains("hc_ffn_fn", StringComparison.OrdinalIgnoreCase))
+            {
+                bool isAttn = name.Contains("hc_attn_fn", StringComparison.OrdinalIgnoreCase);
+                if (name.Contains("bias", StringComparison.OrdinalIgnoreCase))
+                {
+                    int outDim = Config.MhcOutputDim;
+                    return isAttn
+                        ? (b.MhcAttnB ??= new Tensor<float>(outDim))
+                        : (b.MhcFfnB ??= new Tensor<float>(outDim));
+                }
+                int inDim = Config.MhcInputDim;
+                int outDimW = Config.MhcOutputDim;
+                return isAttn
+                    ? (b.MhcAttnW ??= new Tensor<float>(inDim, outDimW))
+                    : (b.MhcFfnW ??= new Tensor<float>(inDim, outDimW));
+            }
 
             // MTP head tensors are float-only (see ResolveTarget): eh_proj is read
             // as a matrix, the norms are vectors.
@@ -966,6 +1000,13 @@ else
         public Tensor<float>? SsmDt { get; set; }   // [SsmTimeStepRank]
         public Tensor<float>? SsmNorm { get; set; } // [SsmValueHeadDim]
 
+        // SenseNova-Loop mHC routers. Stored in SharpMind's [in, out] layout;
+        // MhcRouter transposes to output-major rows once when the block is built.
+        public Tensor<float>? MhcAttnW { get; set; } // [MhcStreams*HiddenDim, MhcOutputDim]
+        public Tensor<float>? MhcAttnB { get; set; } // [MhcOutputDim]
+        public Tensor<float>? MhcFfnW { get; set; }  // [MhcStreams*HiddenDim, MhcOutputDim]
+        public Tensor<float>? MhcFfnB { get; set; }  // [MhcOutputDim]
+
         // Quantized data (byte arrays)
         public byte[]? RawWq { get; set; }
         public byte[]? RawWk { get; set; }
@@ -1260,6 +1301,7 @@ else
             Wqkv?.Dispose(); WGate?.Dispose(); WAlpha?.Dispose(); WBeta?.Dispose(); WOut?.Dispose();
         AttnGate?.Dispose();
             WConv?.Dispose(); SsmA?.Dispose(); SsmDt?.Dispose(); SsmNorm?.Dispose();
+            MhcAttnW?.Dispose(); MhcAttnB?.Dispose(); MhcFfnW?.Dispose(); MhcFfnB?.Dispose();
             WRouter?.Dispose(); WRouterBias?.Dispose();
             DisposeDict(WgateExp); DisposeDict(WgateExpBias);
             DisposeDict(WupExp); DisposeDict(WupExpBias);
