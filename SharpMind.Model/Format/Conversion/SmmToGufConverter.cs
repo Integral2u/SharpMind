@@ -82,6 +82,10 @@ public static class SmmToGufConverter
         kv.Add(new GgufKvPair { Key = "general.architecture", Value = arch });
         kv.Add(new GgufKvPair { Key = $"{arch}.embedding_length", Value = (uint)config.HiddenDim });
         kv.Add(new GgufKvPair { Key = $"{arch}.block_count", Value = (uint)config.NumLayers });
+        if (config.NumLoops > 1)
+            kv.Add(new GgufKvPair { Key = $"{arch}.num_loops", Value = (uint)config.NumLoops });
+        if (config.SkipLoopFinalNorm)
+            kv.Add(new GgufKvPair { Key = $"{arch}.skip_loop_final_norm", Value = true });
         kv.Add(new GgufKvPair { Key = $"{arch}.feed_forward_length", Value = (uint)config.FfnDim });
         kv.Add(new GgufKvPair { Key = $"{arch}.context_length", Value = (uint)config.MaxSeqLen });
         kv.Add(new GgufKvPair { Key = $"{arch}.attention.head_count", Value = (uint)config.NumHeads });

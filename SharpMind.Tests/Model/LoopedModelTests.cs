@@ -5,6 +5,7 @@ using SharpMind.Inference;
 using SharpMind.Model;
 using SharpMind.Model.Config;
 using SharpMind.Model.Format;
+using SharpMind.Model.Format.Conversion;
 using SharpMind.Tokenization;
 using SharpMind.Tokenization.Vocab;
 using SharpMind.Training;
@@ -194,6 +195,50 @@ public class LoopedModelTests
             if (fragment.Length > 0) fragments++;
         }
         Assert.True(fragments > 0);
+    }
+
+    [Fact]
+    public void LoopedConfig_RoundTripsThroughSmmAndGgufConversion()
+    {
+        var config = TinyLoopConfig with { SkipLoopFinalNorm = true };
+        var sharp = config.ForModel(HardwareTier.Scalar);
+        var weights = ModelFactory.CreateForTraining(config, sharp);
+        WeightInitializer.InitializeRandomly(weights, seed: 77);
+        var tokens = new List<string>();
+        for (int b = 0; b < config.VocabSize; b++) tokens.Add(Vocabulary.ByteTokenString(b));
+        var tokenizer = Tokenizer.FromGguf([.. tokens], merges: null, tokenTypes: null, bosId: -1, eosId: -1);
+
+        string root = Path.Combine(Path.GetTempPath(), "sharpmind_looped_smm_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            string smm = Path.Combine(root, "looped.smm");
+            string gguf = Path.Combine(root, "looped.gguf");
+            string smmAgain = Path.Combine(root, "looped-again.smm");
+            SmmTrainingExporter.Export(weights, tokenizer, smm, new SmmWriteOptions { Source = "test" });
+
+            var smmCfg = SmmLoader.LoadConfig(SmmLoader.LoadMeta(smm));
+            Assert.NotNull(smmCfg);
+            Assert.Equal(4, smmCfg!.NumLoops);
+            Assert.True(smmCfg.SkipLoopFinalNorm);
+
+            SmmToGufConverter.Convert(smm, gguf);
+            var ggufCfg = GgufLoader.LoadConfig(GgufLoader.LoadMeta(gguf));
+            Assert.NotNull(ggufCfg);
+            Assert.Equal("ouro", ggufCfg!.Architecture);
+            Assert.Equal(4, ggufCfg.NumLoops);
+            Assert.True(ggufCfg.SkipLoopFinalNorm);
+
+            GgufToSmmConverter.Convert(gguf, smmAgain);
+            var roundTrip = SmmLoader.LoadConfig(SmmLoader.LoadMeta(smmAgain));
+            Assert.NotNull(roundTrip);
+            Assert.Equal(4, roundTrip!.NumLoops);
+            Assert.True(roundTrip.SkipLoopFinalNorm);
+        }
+        finally
+        {
+            try { Directory.Delete(root, true); } catch (IOException) { }
+        }
     }
 
     private static ModelMetaData BuildMeta(string arch, (string Key, object Value)[] extraKv)
