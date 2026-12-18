@@ -29,6 +29,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   loading, GPU inference and training reject looped models with a clear
   message.
 
+- **SenseNova-Loop (`sensenova_loop`)** - Added CPU inference support for
+  SenseNova-Loop's partial loop schedule, two-stream mHC residual routing, and
+  fused Qwen3.5 Gated DeltaNet tensors. `ModelConfig` gains `LoopStart` /
+  `LoopEnd` plus mHC settings; logical slots execute physical layers
+  `0..LoopStart-1`, the interval `[LoopStart, LoopEnd)` `NumLoops` times, then
+  the post-loop layers, while `MapStoredLayerIndexToPhysical` maps the GGUF's
+  execution-slot post-loop names (`blk.52..55` on the 9B model) to physical
+  blocks 28-31. On `SenseNova-Loop-9B-Q4_K_M.gguf` this yields 32 stored layers
+  and 56 executions (42 DeltaNet + 14 full-attention cache slots), with the
+  release file's `attn_qkv_gate` and `ssm_beta_alpha` split into the existing
+  QKV/gate and beta/alpha weights. `MhcRouter` / `MhcTransformerBlock` implement
+  the FP32 residual-stream routers, sigmoid pre/post branch gates, log-space
+  Sinkhorn stream mixing and enter/leave stream expansion/reduction; the
+  optional MTP block is ignored for looped trunk inference (`NextnPredictLayers`
+  stays 0) because looped MTP remains unsupported. GGUF GPU/streaming/training
+  restrictions and Studio handoff docs were updated; SMM -> GGUF export now
+  refuses partial-loop/mHC configs instead of writing an invalid file.
+  Validated by metadata/schedule/loader/mHC unit tests and a real
+  `StandardGenerator` smoke on `SenseNova-Loop-9B-Q4_K_M.gguf`
+  (`resident` Full load): the model loaded 32 physical layers, ran all
+  56 executions, and generated coherent text for the raw continuation prompt.
+
 - **Practical IQ quantization encoders** - `TensorQuantizer` can now encode
   `IQ4_NL`, `IQ4_XS`, `IQ3_S` and `IQ3_XXS` in addition to F16/F32, Q4_0/Q8_0
   and the K-quants (`Q2_K..Q8_K`), so `SmmQuantizer`, `GgufQuantizer`,

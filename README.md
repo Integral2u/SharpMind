@@ -545,6 +545,28 @@ layer's scratch instead of scaling workspace memory by the loop count. Looped
 inference is CPU-only in this pass: streaming weight loading, GPU inference and
 training report a clear unsupported-model message.
 
+SenseNova-Loop GGUFs (`general.architecture` = `sensenova_loop`) use a partial
+loop schedule: physical layers 4-27 execute twice while layers 0-3 and 28-31
+run once, producing 56 layer executions from 32 stored blocks on the 9B model.
+SharpMind reads `{arch}.loop.start` / `loop.end` / `loop.count`, maps post-loop
+tensors named by execution slot (the release GGUF stores physical layers 28-31
+as `blk.52..55`) back to their physical blocks via
+`ModelConfig.MapStoredLayerIndexToPhysical`, and allocates a separate cache
+slot for every execution (42 Gated DeltaNet states and 14 full-attention KV
+slots for the 9B model). The architecture is a Qwen3.5-family hybrid (three
+linear-attention layers and one full-attention layer per four) with fused
+`attn_qkv_gate` / `ssm_beta_alpha` tensors that SharpMind splits while loading.
+Inside the loop interval, two-stream manifold-constrained hyper-connections
+(mHC) replace the ordinary residual path: FP32 routers produce sigmoid
+pre/post branch weights and a 20-iteration log-space Sinkhorn stream-mixing
+matrix, and each loop visit expands or reduces the residual streams at the
+interval boundaries. `ModelConfig` exposes `LoopStart`, `LoopEnd`,
+`MhcStart/End/Streams/Iterations`, `PhysicalLayerIndex` and
+`MapStoredLayerIndexToPhysical`. The optional MTP block carried at the end of
+the release GGUF is ignored for trunk inference because looped MTP remains
+unsupported; GPU inference, streaming loading and training still fail loudly
+for all looped models.
+
 ---
 
 ## The "JigSaw" dispatch mechanism
