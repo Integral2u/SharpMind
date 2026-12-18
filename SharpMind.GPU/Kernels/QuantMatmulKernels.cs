@@ -47,13 +47,64 @@ internal static class QuantMatmulKernels
         or QuantDType.IQ4_XS or QuantDType.IQ2_XXS or QuantDType.IQ2_XS or QuantDType.IQ3_XXS
         or QuantDType.IQ2_S or QuantDType.IQ3_S;
 
+    /// <summary>
+    /// The 1-bit/ternary/sub-byte formats with dedicated on-device decode kernels:
+    /// Q1_0, Q2_0, PTQ1_0, IQ1_S, IQ1_M, TQ1_0 and TQ2_0. They use per-output-row
+    /// block addressing (like the 32-element block formats) with format-specific
+    /// block sizes; Q1_0/PTQ1_0 are 128-value blocks, Q2_0 is 64, the rest 256.
+    /// </summary>
+    internal static bool IsOneBit(QuantDType q) =>
+        q is QuantDType.Q1_0 or QuantDType.Q2_0 or QuantDType.PTQ1_0
+            or QuantDType.IQ1_S or QuantDType.IQ1_M or QuantDType.TQ1_0 or QuantDType.TQ2_0;
+
+    /// <summary>Values covered by one raw block for the 1-bit/ternary formats.</summary>
+    internal static int QKOneBit(QuantDType q)
+    {
+        if (q == QuantDType.Q1_0 || q == QuantDType.PTQ1_0) return 128;
+        if (q == QuantDType.Q2_0) return 64;
+        return 256;
+    }
+
+    /// <summary>Raw byte count of one block for the 1-bit/ternary formats (throwing host guard).</summary>
+    internal static int BlockBytesOneBit(QuantDType q) => q switch
+    {
+        QuantDType.Q1_0 => 18,
+        QuantDType.Q2_0 => 18,
+        QuantDType.PTQ1_0 => 28,
+        QuantDType.IQ1_S => 50,
+        QuantDType.IQ1_M => 56,
+        QuantDType.TQ1_0 => 54,
+        QuantDType.TQ2_0 => 66,
+        _ => throw new NotSupportedException($"Not a 1-bit/ternary GPU quant: {q}."),
+    };
+
+    private static int BlockSizeOneBit(QuantDType q)
+    {
+        if (q == QuantDType.Q1_0) return 18;
+        if (q == QuantDType.Q2_0) return 18;
+        if (q == QuantDType.PTQ1_0) return 28;
+        if (q == QuantDType.IQ1_S) return 50;
+        if (q == QuantDType.IQ1_M) return 56;
+        if (q == QuantDType.TQ1_0) return 54;
+        return 66;   // TQ2_0
+    }
+
+    private static int QKOneBitDevice(QuantDType q)
+    {
+        if (q == QuantDType.Q1_0 || q == QuantDType.PTQ1_0) return 128;
+        if (q == QuantDType.Q2_0) return 64;
+        return 256;
+    }
+
     /// <summary>Little-endian f16 at <paramref name="block"/> -> float. Pure arithmetic, matching
     /// <c>HalfToFloat_Scalar</c>: subnormal (exp5 == 0) is <c>mant · 2^-24</c>, everything in the
     /// normal range is <c>±(1 + mant/1024) · 2^(exp5-15)</c>. Scale values in real weights are
     /// finite normals (or zero), so the exp5==31 inf/nan path is unreachable.</summary>
     private static float ReadHalf(ArrayView<byte> w, long offset)
+        => HalfFromBits((ushort)(w[offset] | (w[offset + 1] << 8)));
+
+    private static float HalfFromBits(ushort v)
     {
-        ushort v = (ushort)(w[offset] | (w[offset + 1] << 8));
         int exp5 = (v >> 10) & 0x1F;
         float sign = (v & 0x8000) != 0 ? -1f : 1f;
         float res;
@@ -273,6 +324,173 @@ internal static class QuantMatmulKernels
     public static void Q8_0Gather(Index1D idx, ArrayView<float> x, ArrayView<byte> table,
         ArrayView<int> ids, int cols, int nBlocks)
         => DequantGather(idx, x, table, ids, cols, nBlocks, QuantDType.Q8_0);
+
+    /// <summary>Ternary base-3 digit extraction matching the CPU <c>TQ1_0_Digit</c>
+    /// (the byte multiply wraps at 256 before the top-two-bit shift).</summary>
+    private static int Tq1Digit(byte raw, int n)
+    {
+        int pow = n == 0 ? 1 : n == 1 ? 3 : n == 2 ? 9 : n == 3 ? 27 : 81;
+        int q = (raw * pow) & 255;
+        return (q * 3) >> 8;
+    }
+
+    /// <summary>Decodes one element <paramref name="pos"/> of a 1-bit/ternary block.
+    /// Mirrors the CPU Decode*Block helpers exactly; <paramref name="grid"/> is the
+    /// signed IQ1_S codebook (stored as raw bytes and reinterpreted with ToSByte).</summary>
+    private static float OneBitValue(QuantDType q, ArrayView<byte> w, ArrayView<byte> grid,
+        long block, int pos)
+    {
+        if (q == QuantDType.Q1_0)
+        {
+            float d = ReadHalf(w, block);
+            byte qs = w[block + 2 + (pos >> 3)];
+            return ((qs >> (pos & 7)) & 1) != 0 ? d : -d;
+        }
+        if (q == QuantDType.Q2_0)
+        {
+            float d = ReadHalf(w, block);
+            byte qs = w[block + 2 + (pos >> 2)];
+            int v = ((qs >> ((pos & 3) * 2)) & 3) - 1;
+            return v * d;
+        }
+        if (q == QuantDType.TQ2_0)
+        {
+            float d = ReadHalf(w, block + 64);
+            int j = (pos >> 7) << 5;
+            int within = pos & 127;
+            int l = within >> 5;
+            int m = within & 31;
+            byte qs = w[block + j + m];
+            int v = ((qs >> (l * 2)) & 3) - 1;
+            return v * d;
+        }
+        if (q == QuantDType.TQ1_0)
+        {
+            float d = ReadHalf(w, block + 52);
+            if (pos < 160)
+            {
+                int n = pos >> 5;
+                int m = pos & 31;
+                return (Tq1Digit(w[block + m], n) - 1) * d;
+            }
+            if (pos < 240)
+            {
+                int p = pos - 160;
+                int n = p >> 4;
+                int m = p & 15;
+                return (Tq1Digit(w[block + 32 + m], n) - 1) * d;
+            }
+            int p2 = pos - 240;
+            int n2 = p2 >> 2;
+            int j2 = p2 & 3;
+            return (Tq1Digit(w[block + 48 + j2], n2) - 1) * d;
+        }
+        if (q == QuantDType.PTQ1_0)
+        {
+            float d = ReadHalf(w, block + 26);
+            if (pos < 80)
+            {
+                int n = pos >> 4;
+                int m = pos & 15;
+                return (Tq1Digit(w[block + m], n) - 1) * d;
+            }
+            if (pos < 120)
+            {
+                int p = pos - 80;
+                int n = p >> 3;
+                int m = p & 7;
+                return (Tq1Digit(w[block + 16 + m], n) - 1) * d;
+            }
+            int p2 = pos - 120;
+            int n2 = p2 >> 1;
+            int h = p2 & 1;
+            return (Tq1Digit(w[block + 24 + h], n2) - 1) * d;
+        }
+        if (q == QuantDType.IQ1_S)
+        {
+            float d = ReadHalf(w, block);
+            int g = pos >> 5;
+            int within = pos & 31;
+            int l = within >> 3;
+            int j = within & 7;
+            int qhWord = ReadU16(w, block + 34 + g * 2);
+            float dl = d * (2 * ((qhWord >> 12) & 7) + 1);
+            float delta = (qhWord & 0x8000) != 0 ? -0.125f : 0.125f;
+            int gridIdx = w[block + 2 + g * 4 + l] | (((qhWord >> (3 * l)) & 7) << 8);
+            return dl * (ToSByte(grid[gridIdx * 8 + j]) + delta);
+        }
+        // IQ1_M
+        int ib = pos >> 5;
+        int withinM = pos & 31;
+        int lM = withinM >> 3;
+        int jM = withinM & 7;
+        int sc0 = ReadU16(w, block + 48);
+        int sc1 = ReadU16(w, block + 50);
+        int sc2 = ReadU16(w, block + 52);
+        int sc3 = ReadU16(w, block + 54);
+        int halfBits = (sc0 >> 12) | ((sc1 >> 8) & 0x00F0)
+            | ((sc2 >> 4) & 0x0F00) | (sc3 & 0xF000);
+        float dM = HalfFromBits((ushort)halfBits);
+        int scWord = ReadU16(w, block + 48 + (ib / 2) * 2);
+        int scaleShift = 6 * (ib & 1);
+        float dl1 = dM * (2 * ((scWord >> scaleShift) & 7) + 1);
+        float dl2 = dM * (2 * ((scWord >> (scaleShift + 3)) & 7) + 1);
+        int qh0 = w[block + 32 + 2 * ib];
+        int qh1 = w[block + 32 + 2 * ib + 1];
+        int idx0 = w[block + 4 * ib + 0] | ((qh0 << 8) & 0x700);
+        int idx1 = w[block + 4 * ib + 1] | ((qh0 << 4) & 0x700);
+        int idx2 = w[block + 4 * ib + 2] | ((qh1 << 8) & 0x700);
+        int idx3 = w[block + 4 * ib + 3] | ((qh1 << 4) & 0x700);
+        float delta0 = (qh0 & 0x08) != 0 ? -0.125f : 0.125f;
+        float delta1 = (qh0 & 0x80) != 0 ? -0.125f : 0.125f;
+        float delta2 = (qh1 & 0x08) != 0 ? -0.125f : 0.125f;
+        float delta3 = (qh1 & 0x80) != 0 ? -0.125f : 0.125f;
+        int gidx = lM == 0 ? idx0 : lM == 1 ? idx1 : lM == 2 ? idx2 : idx3;
+        float dd = lM == 0 ? delta0 : lM == 1 ? delta1 : lM == 2 ? delta2 : delta3;
+        float sc = lM < 2 ? dl1 : dl2;
+        return sc * (ToSByte(grid[gidx * 8 + jM]) + dd);
+    }
+
+    /// <summary>
+    /// y[i,o] = sum_k x[i,k] * w_q[o,k] for a 1-bit/ternary matrix using the
+    /// CPU scalar per-column block addressing: nBlocks = ceil(K / qk), and each
+    /// output column's blocks are contiguous starting at o*nBlocks*blockBytes.
+    /// Supports padded tail blocks so unaligned GGUF rows stay on the device.
+    /// </summary>
+    public static void DequantMatmul1Bit(Index1D idx, ArrayView<float> y, ArrayView<float> x,
+        ArrayView<byte> w, ArrayView<byte> grid, int K, int N, int nBlocks, QuantDType q)
+    {
+        int i = idx / N, o = idx - i * N;
+        int qk = QKOneBitDevice(q);
+        int blockBytes = BlockSizeOneBit(q);
+        int inRow = i * K;
+        double acc = 0;
+        for (int b = 0; b < nBlocks; b++)
+        {
+            long block = (long)o * nBlocks * blockBytes + (long)b * blockBytes;
+            int inBase = b * qk;
+            int end = inBase + qk < K ? qk : K - inBase;
+            for (int t = 0; t < end; t++)
+                acc += (double)(x[inRow + inBase + t] * OneBitValue(q, w, grid, block, t));
+        }
+        y[idx] = (float)acc;
+    }
+
+    /// <summary>x[i,d] = dequant(embedding[ids[i]][d]) for a 1-bit/ternary
+    /// embedding table; row addressing matches <see cref="DequantMatmul1Bit"/>.</summary>
+    public static void DequantGather1Bit(Index1D idx, ArrayView<float> x, ArrayView<byte> table,
+        ArrayView<int> ids, ArrayView<byte> grid, int cols, int nBlocks, QuantDType q)
+    {
+        int t = idx / cols;
+        int d = idx - t * cols;
+        int token = ids[t];
+        int qk = QKOneBitDevice(q);
+        int blockBytes = BlockSizeOneBit(q);
+        int b = d / qk;
+        long block = (long)token * nBlocks * blockBytes + (long)b * blockBytes;
+        int pos = d - b * qk;
+        x[idx] = OneBitValue(q, table, grid, block, pos);
+    }
 
     /// <summary>Block size for host-side guards of the K-quant super-block formats (throwing).</summary>
     internal static int BlockBytesK(QuantDType q)

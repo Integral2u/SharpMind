@@ -361,6 +361,8 @@ public sealed class GpuInferenceEngine : IInferenceEngine
         QuantDType.Q2_K, QuantDType.Q3_K, QuantDType.Q4_K, QuantDType.Q5_K, QuantDType.Q6_K,
         QuantDType.Q8_K, QuantDType.IQ4_XS,
         QuantDType.IQ2_XXS, QuantDType.IQ2_XS, QuantDType.IQ3_XXS, QuantDType.IQ2_S, QuantDType.IQ3_S,
+        QuantDType.Q1_0, QuantDType.Q2_0, QuantDType.PTQ1_0,
+        QuantDType.IQ1_S, QuantDType.IQ1_M, QuantDType.TQ1_0, QuantDType.TQ2_0,
     };
 
     /// <summary>True for the quant dtypes with an on-device dequant matmul/gather kernel
@@ -376,6 +378,10 @@ public sealed class GpuInferenceEngine : IInferenceEngine
     /// </summary>
     internal static bool NeedsHostDequant(int rowLength, QuantDType dtype)
     {
+        // The 1-bit/ternary kernels use per-output-row block addressing (nBlocks =
+        // ceil(row/qk)) just like the 32-block formats, so padded GGUF tails are
+        // addressed correctly without a host fallback.
+        if (Kernels.QuantMatmulKernels.IsOneBit(dtype)) return false;
         if (dtype is QuantDType.F16 or QuantDType.BF16 or QuantDType.MXFP4)
             return rowLength % Kernels.QuantMatmulKernels.QK != 0;
 

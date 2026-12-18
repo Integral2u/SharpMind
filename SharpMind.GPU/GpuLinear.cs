@@ -58,7 +58,8 @@ internal sealed class GpuLinear : IDisposable
             // just on the host for that tensor.
             if (layer is InferenceLinearLayer inf && inf.RawQuantizedData is not null)
             {
-                if (IsOnDeviceDequant(inf.QuantDtype) && !inf.RowPaddedKQuant &&
+                if (IsOnDeviceDequant(inf.QuantDtype) &&
+                    (!inf.RowPaddedKQuant || Kernels.QuantMatmulKernels.IsOneBit(inf.QuantDtype)) &&
                     !GpuInferenceEngine.NeedsHostDequant(inf.InFeatures, inf.QuantDtype))
                 {
                     _quant = inf.QuantDtype;
