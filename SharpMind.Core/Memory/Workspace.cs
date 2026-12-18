@@ -58,6 +58,16 @@ public sealed unsafe class Workspace : IWorkspace
     /// </summary>
     public void Reset() => _offset = 0;
 
+    /// <summary>
+    /// Rewinds the bump offset to a previous <see cref="UsedBytes"/> checkpoint.
+    /// </summary>
+    public void Restore(long usedBytes)
+    {
+        if (usedBytes < 0 || usedBytes > _offset)
+            throw new ArgumentOutOfRangeException(nameof(usedBytes));
+        _offset = usedBytes;
+    }
+
     public long UsedBytes => _offset;
     public long CapacityBytes => _capacity;
     public float UsagePercentage => (float)_offset / _capacity;
@@ -95,6 +105,10 @@ public sealed unsafe class Workspace : IWorkspace
     /// The prefill length used for sizing is capped to keep the workspace under
     /// ~1 GiB. The workspace is primarily sized for the decode hot loop (1 token);
     /// the prefill path for long prompts is handled by the generator.
+    ///
+    /// Looped decoders (Ouro/Nanbeige) rewind the workspace after every logical
+    /// layer, so their callers pass one layer's budget rather than the logical
+    /// layer count (see DecoderArch.Forward).
     /// </summary>
     public static long CalculateRequiredSize(long hiddenDim, long ffnDim, long vocabSize, int numLayers, int maxSeqLen)
     {

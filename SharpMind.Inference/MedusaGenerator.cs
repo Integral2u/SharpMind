@@ -185,10 +185,13 @@ public sealed class MedusaGenerator<T> : IGenerator<T> where T : IKVCacheBuilder
             }
         }
 
+        // Looped blocks rewind their scratch after each logical layer, so their
+        // workspace only needs one layer's budget (see DecoderArch.Forward).
+        int workspaceLayers = model.Config.IsLooped ? 1 : model.Config.NumLogicalLayers;
         _workspace = MemoryHelpers.CreateWorkspace(
             Workspace.CalculateRequiredSize(
                 model.Config.HiddenDim, model.Config.FfnDim, model.Config.VocabSize,
-                model.Config.NumLogicalLayers, model.Config.MaxSeqLen));
+                workspaceLayers, model.Config.MaxSeqLen));
 
         _defaultRng = seed.HasValue ? new Random(seed.Value) : Random.Shared;
         _normedHiddenScratch = new float[model.Config.HiddenDim];

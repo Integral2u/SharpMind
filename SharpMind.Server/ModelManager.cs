@@ -282,8 +282,11 @@ public sealed class ModelManager : IDisposable
                         : new KVCache(1, cfg.NumKvHeads, chunk * Passes, cfg.HeadDimForLayer(phys));
             }
 
+            // Looped blocks rewind their scratch after each logical layer, so a
+            // looped model's warm-up workspace only needs one layer's budget.
+            int workspaceLayers = cfg.IsLooped ? 1 : logicalLayers;
             using var ws = new Core.Memory.Workspace(Core.Memory.Workspace.CalculateRequiredSize(
-                cfg.HiddenDim, cfg.FfnDim, cfg.VocabSize, cfg.NumLogicalLayers, chunk));
+                cfg.HiddenDim, cfg.FfnDim, cfg.VocabSize, workspaceLayers, chunk));
 
             for (int p = 0; p < Passes && !ct.IsCancellationRequested; p++)
             {

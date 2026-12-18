@@ -155,6 +155,7 @@ public sealed class DecoderArch : IArchitecture
                 nameof(caches));
 
         var current = hiddenStates;
+        bool rewindScratch = loops > 1 && workspace is not null;
 
         for (int il = 0; il < logicalCount; il++)
         {
@@ -162,6 +163,8 @@ public sealed class DecoderArch : IArchitecture
 
             if (SkipLayers?.Contains(il) != true)
             {
+                long scratchOffset = rewindScratch ? workspace!.UsedBytes : 0;
+
                 BeforeBlock?.Invoke(il);
 
                 int layerWindow = _config?.WindowSizeForLayer(phys)
@@ -183,6 +186,13 @@ public sealed class DecoderArch : IArchitecture
                         layerCache = caches[cacheIndex];
                 }
                 var next = _blocks[phys].Forward(current, layerCache, positionOffset, causal: true, workspace: workspace, windowSize: layerWindow, perLayerInputs: perLayerInputs);
+
+                // A repeated block mutates the residual stream in place and returns
+                // the same tensor, so its temporary workspace slices are dead once
+                // the call returns. Rewind them so loops reuse one layer's scratch
+                // instead of sizing the workspace for every logical layer.
+                if (rewindScratch && ReferenceEquals(next, current))
+                    workspace!.Restore(scratchOffset);
 
                 if (il > 0 && !ReferenceEquals(current, hiddenStates))
                     current.Dispose();

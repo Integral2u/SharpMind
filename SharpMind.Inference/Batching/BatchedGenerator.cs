@@ -138,8 +138,11 @@ public sealed class BatchedGenerator : IDisposable, IAsyncDisposable
             _mtpMaxTokens = GenerationConfig.MaxMtpDraftTokens;
         }
 
+        // Looped blocks rewind their scratch after each logical layer, so their
+        // workspace only needs one layer's budget (see DecoderArch.Forward).
+        int workspaceLayers = config.IsLooped ? 1 : config.NumLogicalLayers;
         _workspace = MemoryHelpers.CreateWorkspace(Workspace.CalculateRequiredSize(
-            config.HiddenDim, config.FfnDim, config.VocabSize, config.NumLogicalLayers, config.MaxSeqLen));
+            config.HiddenDim, config.FfnDim, config.VocabSize, workspaceLayers, config.MaxSeqLen));
 
         _rowSlots = new int[_options.MaxBatch];
         _rowSeqs = new BatchedSequence[_options.MaxBatch];

@@ -47,6 +47,16 @@ public sealed unsafe class BigWorkspace : IWorkspace
 
     public void Reset() => _offset = 0;
 
+    /// <summary>
+    /// Rewinds the bump offset to a previous <see cref="UsedBytes"/> checkpoint.
+    /// </summary>
+    public void Restore(long usedBytes)
+    {
+        if (usedBytes < 0 || usedBytes > _offset)
+            throw new ArgumentOutOfRangeException(nameof(usedBytes));
+        _offset = usedBytes;
+    }
+
     public long UsedBytes => _offset;
     public long CapacityBytes => _capacity;
     public float UsagePercentage => (float)_offset / _capacity;

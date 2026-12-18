@@ -1,5 +1,13 @@
+using SharpMind.Core;
+using SharpMind.Core.Memory;
+using SharpMind.Core.Tensors;
+using SharpMind.Inference;
+using SharpMind.Model;
 using SharpMind.Model.Config;
 using SharpMind.Model.Format;
+using SharpMind.Tokenization;
+using SharpMind.Tokenization.Vocab;
+using SharpMind.Training;
 using Xunit;
 
 namespace SharpMind.Tests.Model;
@@ -98,6 +106,94 @@ public class LoopedModelTests
     {
         var meta = BuildMeta("ouro", extraKv: [("ouro.num_loops", 0)]);
         Assert.Throws<InvalidDataException>(() => GgufLoader.LoadConfig(meta));
+    }
+
+    private static ModelConfig TinyLoopConfig => new()
+    {
+        Architecture = "ouro",
+        VocabSize = 64,
+        HiddenDim = 32,
+        NumLayers = 2,
+        NumLoops = 4,
+        NumHeads = 4,
+        NumKvHeads = 2,
+        FfnDim = 64,
+        MaxSeqLen = 64,
+    };
+
+    private static Transformer BuildTinyLoopModel(ModelConfig config)
+    {
+        var sharp = config.ForModel(HardwareTier.Scalar);
+        var weights = ModelFactory.CreateForTraining(config, sharp);
+        WeightInitializer.InitializeRandomly(weights, seed: 4242);
+        return ModelFactory.CreateTransformer(weights, sharp, optimizeMemory: false);
+    }
+
+    private static IKVCache[] BuildLoopCaches(ModelConfig config, int capacity) =>
+        [.. Enumerable.Range(0, config.NumLogicalLayers).Select(i =>
+            (IKVCache)new KVCache(1, config.NumKvHeads, capacity,
+                config.HeadDimForLayer(config.PhysicalLayerIndex(i))))];
+
+    [Fact]
+    public void LoopedForward_ReusesWorkspaceScratchAcrossLoops()
+    {
+        var config = TinyLoopConfig;
+        using var model = BuildTinyLoopModel(config);
+        int[] ids = [3, 5, 7, 9, 11, 13, 15, 17];
+        using var input = Tensor<int>.From(ids, 1, ids.Length);
+
+        var refCaches = BuildLoopCaches(config, capacity: 32);
+        var caches = BuildLoopCaches(config, capacity: 32);
+        try
+        {
+            using var expected = model.ForwardLastLogits(input, refCaches, 0, workspace: null);
+
+            // Enough for one block's scratch plus the residual stream and logits,
+            // but far less than all 8 logical layers would consume without rewinding.
+            using var workspace = new Workspace(128 * 1024);
+            using var actual = model.ForwardLastLogits(input, caches, 0, workspace);
+
+            Assert.Equal(config.VocabSize, actual.Shape[^1]);
+            for (int i = 0; i < config.VocabSize; i++)
+                Assert.True(MathF.Abs(expected.Data[i] - actual.Data[i]) < 1e-3f,
+                    $"logit[{i}] workspace={actual.Data[i]} reference={expected.Data[i]}");
+        }
+        finally
+        {
+            foreach (var c in refCaches) c.Dispose();
+            foreach (var c in caches) c.Dispose();
+        }
+    }
+
+    [Fact]
+    public void LoopedOuroWorkspaceBudgetFitsUnderIntMax()
+    {
+        // Ouro-1.4B: 2048 hidden, 5632 FFN, 49152 vocab, 24 physical x 4 loops.
+        // Since DecoderArch rewinds scratch per logical layer, the generator
+        // budgets one layer, keeping the workspace far below BigWorkspace's
+        // int.MaxValue ceiling instead of 2.5 GB.
+        long bytes = Workspace.CalculateRequiredSize(2048, 5632, 49152, 1, 65536);
+        Assert.InRange(bytes, 0, int.MaxValue);
+    }
+
+    [Fact]
+    public async Task StandardGenerator_LoopedModel_GeneratesOnCpu()
+    {
+        var config = TinyLoopConfig;
+        using var model = BuildTinyLoopModel(config);
+        var tokens = new List<string> { "[UNK]", "[BOS]", "[EOS]" };
+        for (int b = 0; b < 256; b++) tokens.Add(Vocabulary.ByteTokenString(b));
+        var tokenizer = Tokenizer.FromGguf([.. tokens], merges: null, tokenTypes: null, bosId: -1, eosId: -1);
+
+        using var generator = new StandardGenerator<KVCacherBuilder>(
+            model, tokenizer, addBos: false, addEos: false, seed: 1);
+        int fragments = 0;
+        await foreach (var fragment in generator.GenerateFromTokensAsync(
+            [1, 2, 3, 4], generation: new GenerationConfig { MaxNewTokens = 4 }))
+        {
+            if (fragment.Length > 0) fragments++;
+        }
+        Assert.True(fragments > 0);
     }
 
     private static ModelMetaData BuildMeta(string arch, (string Key, object Value)[] extraKv)
