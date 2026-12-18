@@ -151,6 +151,7 @@ public sealed class GpuBackpropEngine : ITrainingEngine
         ArgumentNullException.ThrowIfNull(config);
         var c = model.Config;
         static string Why(string s) => $"GPU engine (M1) does not support {s}; use the CPU engine (BackpropEngine), which does.";
+        if (c.IsLooped) throw new NotSupportedException(Why("looped models"));
         if (model.FinalNorm is not RmsNormLayer) throw new NotSupportedException(Why($"a {model.FinalNorm.GetType().Name} final norm — LayerNorm, only RMSNorm"));
         if (c.PositionalEncoding is not (PositionalEncoding.RoPE or PositionalEncoding.NoPE)) throw new NotSupportedException(Why($"positional encoding {c.PositionalEncoding}"));
         if (config.Ffn == FfnKind.MoE) throw new NotSupportedException(Why("MoE"));
