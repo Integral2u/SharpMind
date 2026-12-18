@@ -41,7 +41,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Verified on real Unsloth UD-IQ1_S/IQ1_M and Qwen3.5-Q1_0 GGUFs: every tensor
   of the UD-IQ1_S file decodes bit-for-bit against `ggml`, Qwen3.5-Q1_0 greedy
   tokens match llama.cpp, and the low-bit files load and generate through
-  `StandardGenerator` (token quality degrades at these bit rates); isolated
+  `StandardGenerator`. Chat-templated smoke tests show Qwen3 UD-IQ3_XXS answers
+  coherently (`The capital of France is **Paris**.`), while UD-IQ1_S/IQ1_M and
+  Qwen3.5-Q1_0 produce garbled text at 1-bit (Q1_0 and IQ1 are read-only
+  experimental quality); isolated
   `M=1` matmul improves ~7.8x (Q1_0), ~3.7x (Q2_0), ~1.5x
   (IQ1_S/IQ1_M/TQ2_0/PTQ1_0) and ~1.3x (TQ1_0) over scalar.
 
