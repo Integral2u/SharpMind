@@ -1122,4 +1122,176 @@ public sealed class GpuQuantMatmulTests
     {
         Assert.Contains(q, GpuInferenceEngine.SupportedDtypes);
     }
+
+    private static int OneBitQKOf(QuantDType q) => q switch
+    {
+        QuantDType.Q1_0 or QuantDType.PTQ1_0 => 128,
+        QuantDType.Q2_0 => 64,
+        _ => 256,
+    };
+
+    private static int OneBitBlockBytesOf(QuantDType q) => q switch
+    {
+        QuantDType.Q1_0 => 18,
+        QuantDType.Q2_0 => 18,
+        QuantDType.PTQ1_0 => 28,
+        QuantDType.IQ1_S => 50,
+        QuantDType.IQ1_M => 56,
+        QuantDType.TQ1_0 => 54,
+        QuantDType.TQ2_0 => 66,
+        _ => throw new InvalidOperationException($"not a 1-bit/ternary format: {q}"),
+    };
+
+    private static void PutHalfOne(byte[] raw, int offset)
+    {
+        raw[offset] = 0x00;
+        raw[offset + 1] = 0x3C; // fp16 1.0
+    }
+
+    private static byte[] RandomOneBit(QuantDType q, int rows, int cols, Random rng)
+    {
+        int qk = OneBitQKOf(q);
+        int blockBytes = OneBitBlockBytesOf(q);
+        int nBlocks = (cols + qk - 1) / qk;
+        var raw = new byte[rows * nBlocks * blockBytes];
+        rng.NextBytes(raw);
+        for (int r = 0; r < rows; r++)
+        {
+            for (int b = 0; b < nBlocks; b++)
+            {
+                int o = (r * nBlocks + b) * blockBytes;
+                if (q == QuantDType.IQ1_M)
+                {
+                    // Distribute the four top nibbles so the assembled fp16 scale is
+                    // 0x3C00 (1.0), leaving the low 12 scale/delta bits random.
+                    int sc0 = ((raw[o + 48] | (raw[o + 49] << 8)) & 0x0FFF) | (0x0 << 12);
+                    int sc1 = ((raw[o + 50] | (raw[o + 51] << 8)) & 0x0FFF) | (0x0 << 12);
+                    int sc2 = ((raw[o + 52] | (raw[o + 53] << 8)) & 0x0FFF) | (0xC << 12);
+                    int sc3 = ((raw[o + 54] | (raw[o + 55] << 8)) & 0x0FFF) | (0x3 << 12);
+                    raw[o + 48] = (byte)sc0; raw[o + 49] = (byte)(sc0 >> 8);
+                    raw[o + 50] = (byte)sc1; raw[o + 51] = (byte)(sc1 >> 8);
+                    raw[o + 52] = (byte)sc2; raw[o + 53] = (byte)(sc2 >> 8);
+                    raw[o + 54] = (byte)sc3; raw[o + 55] = (byte)(sc3 >> 8);
+                }
+                else
+                {
+                    PutHalfOne(raw, o + q switch
+                    {
+                        QuantDType.Q1_0 or QuantDType.Q2_0 or QuantDType.IQ1_S => 0,
+                        QuantDType.PTQ1_0 => 26,
+                        QuantDType.TQ1_0 => 52,
+                        QuantDType.TQ2_0 => 64,
+                        _ => 0,
+                    });
+                }
+            }
+        }
+        return raw;
+    }
+
+    private static unsafe float VecDotForOneBit(float* input, byte* raw, int col, int features, QuantDType q)
+        => q switch
+        {
+            QuantDType.Q1_0 => QuantizationKernels.VecDotQ1_0_Scalar(input, raw, col, features),
+            QuantDType.Q2_0 => QuantizationKernels.VecDotQ2_0_Scalar(input, raw, col, features),
+            QuantDType.PTQ1_0 => QuantizationKernels.VecDotPTQ1_0_Scalar(input, raw, col, features),
+            QuantDType.IQ1_S => QuantizationKernels.VecDotIQ1_S_Scalar(input, raw, col, features),
+            QuantDType.IQ1_M => QuantizationKernels.VecDotIQ1_M_Scalar(input, raw, col, features),
+            QuantDType.TQ1_0 => QuantizationKernels.VecDotTQ1_0_Scalar(input, raw, col, features),
+            _ => QuantizationKernels.VecDotTQ2_0_Scalar(input, raw, col, features),
+        };
+
+    private static void ReadOneBit(QuantDType q, byte[] raw, float[] decoded)
+    {
+        using var ms = new MemoryStream(raw);
+        using var reader = new BinaryReader(ms);
+        switch (q)
+        {
+            case QuantDType.Q1_0: QuantizationKernels.ReadQ1_0_Scalar(reader, decoded, decoded.Length); break;
+            case QuantDType.Q2_0: QuantizationKernels.ReadQ2_0_Scalar(reader, decoded, decoded.Length); break;
+            case QuantDType.PTQ1_0: QuantizationKernels.ReadPTQ1_0_Scalar(reader, decoded, decoded.Length); break;
+            case QuantDType.IQ1_S: QuantizationKernels.ReadIQ1_S_Scalar(reader, decoded, decoded.Length); break;
+            case QuantDType.IQ1_M: QuantizationKernels.ReadIQ1_M_Scalar(reader, decoded, decoded.Length); break;
+            case QuantDType.TQ1_0: QuantizationKernels.ReadTQ1_0_Scalar(reader, decoded, decoded.Length); break;
+            default: QuantizationKernels.ReadTQ2_0_Scalar(reader, decoded, decoded.Length); break;
+        }
+    }
+
+    [Theory]
+    [InlineData(QuantDType.Q1_0)]
+    [InlineData(QuantDType.Q2_0)]
+    [InlineData(QuantDType.PTQ1_0)]
+    [InlineData(QuantDType.IQ1_S)]
+    [InlineData(QuantDType.IQ1_M)]
+    [InlineData(QuantDType.TQ1_0)]
+    [InlineData(QuantDType.TQ2_0)]
+    public unsafe void OneBitMatmul_AgreesWithVecDotScalar(QuantDType q)
+    {
+        int M = 4, K = 512, N = 32;
+        var rnd = new Random(107 + (int)q);
+        byte[] raw = RandomOneBit(q, N, K, rnd);
+        var x = new float[M * K];
+        for (int i = 0; i < x.Length; i++) x[i] = (float)(rnd.NextDouble() * 2 - 1) * 0.5f;
+
+        var want = new float[M * N];
+        fixed (float* px = x)
+        fixed (byte* praw = raw)
+            for (int i = 0; i < M; i++)
+                for (int o = 0; o < N; o++)
+                    want[i * N + o] = VecDotForOneBit(px + i * K, praw, o, K, q);
+
+        using var xb = new DeviceBuffer(Dev, M, K);
+        using var yb = new DeviceBuffer(Dev, M, N);
+        using var wb = new DeviceByteBuffer(Dev.Accelerator, raw);
+        xb.Tensor.Upload(x);
+        Dev.Kernels.DequantMatmul(yb.Tensor, xb.Tensor, wb, K, N, q);
+        var got = yb.Tensor.ToArray();
+
+        GpuTestDevice.AssertClose(want, got, 2e-5, $"{q} DequantMatmul1Bit vs VecDot*_Scalar");
+    }
+
+    [Theory]
+    [InlineData(QuantDType.Q1_0)]
+    [InlineData(QuantDType.Q2_0)]
+    [InlineData(QuantDType.PTQ1_0)]
+    [InlineData(QuantDType.IQ1_S)]
+    [InlineData(QuantDType.IQ1_M)]
+    [InlineData(QuantDType.TQ1_0)]
+    [InlineData(QuantDType.TQ2_0)]
+    public void OneBitGather_MatchesCpuRead(QuantDType q)
+    {
+        int V = 8, K = 512;
+        var rnd = new Random(109 + (int)q);
+        byte[] raw = RandomOneBit(q, V, K, rnd);
+        var decoded = new float[V * K];
+        ReadOneBit(q, raw, decoded);
+
+        var ids = new int[] { 3, 7, 0, 5 };
+        int M = ids.Length;
+        var want = new float[M * K];
+        for (int i = 0; i < M; i++)
+            for (int d = 0; d < K; d++)
+                want[i * K + d] = decoded[ids[i] * K + d];
+
+        using var gxb = new DeviceBuffer(Dev, M, K);
+        using var tb = new DeviceByteBuffer(Dev.Accelerator, raw);
+        using var idsDev = Dev.UploadInts(ids);
+        Dev.Kernels.DequantGather(gxb.Tensor, tb, idsDev.View, K, q);
+        var got = gxb.Tensor.ToArray();
+
+        GpuTestDevice.AssertClose(want, got, 2e-5, $"{q} DequantGather1Bit vs CPU read");
+    }
+
+    [Theory]
+    [InlineData(QuantDType.Q1_0)]
+    [InlineData(QuantDType.Q2_0)]
+    [InlineData(QuantDType.PTQ1_0)]
+    [InlineData(QuantDType.IQ1_S)]
+    [InlineData(QuantDType.IQ1_M)]
+    [InlineData(QuantDType.TQ1_0)]
+    [InlineData(QuantDType.TQ2_0)]
+    public void OneBit_IsReportedAsOnDevice(QuantDType q)
+    {
+        Assert.Contains(q, GpuInferenceEngine.SupportedDtypes);
+    }
 }
