@@ -529,6 +529,8 @@ Like generator builders, a custom `IKVCacheBuilder` is discovered by reflection 
 
 Full GGUF-style quant coverage - Q2_K through Q8_0/Q8_1/Q8_K, plus the classic block types (Q4_0/Q4_1/Q5_0/Q5_1) and several 1-bit/ternary formats (Q1_0, Q2_0, IQ1_S, IQ1_M, TQ1_0, TQ2_0, PTQ1_0) - each with scalar and AVX2/FMA vec-dot/matmul kernel variants. On Arm64 a `HardwareTier.Arm64` tier is detected (AdvSimd); Q4_K, Q6_K and Q8_0 have NEON vec-dot and matmul kernels, and every other quant key still resolves to its scalar target until its NEON kernel lands. GPU inference adds on-device dequant matmul/gather kernels for Q8_0, the classic block types, Q2_K..Q6_K, MXFP4 and the IQ families; a dtype with no device kernel (notably Q8_K and the 1-bit/ternary family) is host-routed per tensor instead of refusing the model. The 1-bit/ternary formats are loadable but experimental: at 1-2 bits, output quality degrades sharply (for chat, prefer IQ3_XXS/Q2_K or higher). See [GPU acceleration](#gpu-acceleration-inference-and-training).
 
+For writing/quantizing, `TensorQuantizer` encodes F32/F16, Q4_0/Q8_0, the K-quants Q2_K..Q8_K, and the practical I-quants IQ4_NL, IQ4_XS, IQ3_S and IQ3_XXS; `SmmQuantizer`, `GgufQuantizer`, `SmmWriter` and QAT export all route through it. The 1-bit/ternary formats (plus IQ1/IQ2 and MXFP4) remain read/decode-only. `GgufSmokeProbe quantize` accepts `iq4nl`/`iq4xs`/`iq3s`/`iq3xxs` targets alongside the K-quants and legacy formats, and the CUI model quantizer lists them with their approximate bits per weight.
+
 ### Looped transformers and recurrent depth
 
 Ouro and Nanbeige GGUFs (`general.architecture` = `ouro` / `nanbeige`)

@@ -29,6 +29,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   loading, GPU inference and training reject looped models with a clear
   message.
 
+- **Practical IQ quantization encoders** - `TensorQuantizer` can now encode
+  `IQ4_NL`, `IQ4_XS`, `IQ3_S` and `IQ3_XXS` in addition to F16/F32, Q4_0/Q8_0
+  and the K-quants (`Q2_K..Q8_K`), so `SmmQuantizer`, `GgufQuantizer`,
+  `SmmWriter` and QAT export can write practical low-bit sizes without dropping
+  to experimental 1-bit. IQ4 blocks use the 16-entry `iq4nl` lattice with a
+  least-squares scale and nearest-code refinement; IQ3 blocks use a
+  precomputed nearest-grid lookup over the canonical 4-value grids, sign
+  planes, and coordinate descent on the shared sub-block scale. Encoded bytes
+  are layout-compatible with the existing scalar/AVX2/FMA/GPU decode paths.
+  Uniform-weight round-trip RMS error: 6.6% IQ4_NL, 7.0% IQ4_XS, 12.1% IQ3_S,
+  18.1% IQ3_XXS (Q4_K/Q3_K/Q2_K encoders measured 12%/25%/35% under the same
+  style of test). `GgufSmokeProbe quantize` accepts
+  `iq4nl`/`iq4xs`/`iq3s`/`iq3xxs`, and the CUI model quantizer exposes the
+  same targets. Validated by quantizing `Tiny-LLM.Q8_0.gguf` to all four
+  formats: every emitted tensor decodes bit-exact (`maxAbs=0`) against
+  `ggml`'s `to_float` and scalar/AVX2/FMA vec-dot, and all four files load and
+  generate in SharpMind. 1-bit/ternary and IQ2 formats remain decode-only.
+
 - **Sub-1-bit and ternary quantization kernels** - Q1_0 now follows the
   canonical 128-element sign block (`d[2]+qs[16]=18B`), and Q2_0 (`d[2]+qs[16]=18B`,
   64 elements) and PTQ1_0 (`qs[24]+qh[2]+d[2]=28B`, 128 elements, group-128
