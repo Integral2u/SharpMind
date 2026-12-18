@@ -354,17 +354,28 @@ public sealed class MainWindow : Window
         string? sourcePath = FilePickerDialog.Show("Quantize model", start, PickerMode.File, patterns: ["*.smm"]);
         if (sourcePath is null) return;
 
-        var levels = new[] { QuantDType.Q8_K, QuantDType.Q6_K, QuantDType.Q5_K, QuantDType.Q4_K, QuantDType.Q3_K, QuantDType.Q2_K };
-        string[] options = ["Q8_K (best quality)", "Q6_K", "Q5_K", "Q4_K (balanced)", "Q3_K", "Q2_K (smallest)", "Fit byte budget…"];
+        var levels = new[]
+        {
+            QuantDType.Q8_K, QuantDType.Q6_K, QuantDType.Q5_K, QuantDType.Q4_K,
+            QuantDType.IQ4_XS, QuantDType.IQ4_NL, QuantDType.Q3_K, QuantDType.IQ3_S,
+            QuantDType.IQ3_XXS, QuantDType.Q2_K,
+        };
+        string[] options =
+        [
+            "Q8_K (best quality)", "Q6_K", "Q5_K", "Q4_K (balanced)",
+            "IQ4_XS (~4.25 bpw)", "IQ4_NL (~4.5 bpw)", "Q3_K",
+            "IQ3_S (~3.44 bpw)", "IQ3_XXS (~3.06 bpw)", "Q2_K (smallest)",
+            "Fit byte budget…",
+        ];
 
-        var picker = new Dialog("Quantize model", 46, 12);
+        var picker = new Dialog("Quantize model", 46, 16);
         var prompt = new Label("Quantize weights to:") { X = 1, Y = 1 };
         var list = new ListView(options) { X = 1, Y = 2, Width = 44, Height = options.Length };
         var trigger = new Action(() =>
         {
             int i = list.SelectedItem;
             if (i < 0 || i >= options.Length) return;
-            if (i < 6)
+            if (i < levels.Length)
             {
                 Application.RequestStop();
                 RunQuantize(sourcePath, levels[i], $"Quantize model — {levels[i]}");

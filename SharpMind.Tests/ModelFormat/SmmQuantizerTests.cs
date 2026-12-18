@@ -68,6 +68,10 @@ public class SmmQuantizerTests : IDisposable
         yield return [QuantDType.Q4_K];
         yield return [QuantDType.Q6_K];
         yield return [QuantDType.Q8_K];
+        yield return [QuantDType.IQ4_NL];
+        yield return [QuantDType.IQ4_XS];
+        yield return [QuantDType.IQ3_XXS];
+        yield return [QuantDType.IQ3_S];
     }
 
     /// <summary>
@@ -224,6 +228,10 @@ public class SmmQuantizerTests : IDisposable
         QuantDType.Q4_K => 0.120f,
         QuantDType.Q3_K => 0.250f,
         QuantDType.Q2_K => 0.350f,
+        QuantDType.IQ4_NL => 0.090f,
+        QuantDType.IQ4_XS => 0.090f,
+        QuantDType.IQ3_S => 0.160f,
+        QuantDType.IQ3_XXS => 0.220f,
         _ => throw new ArgumentOutOfRangeException(nameof(dtype)),
     };
 

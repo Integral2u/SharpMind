@@ -62,7 +62,7 @@ public static class SmmWriter
         options ??= new SmmWriteOptions();
         if (options.QuantizationLevel is not null && !TensorQuantizer.IsSupportedTarget(options.QuantizationLevel.Value))
             throw new NotSupportedException(
-                $"Quantization level {options.QuantizationLevel} is not supported. Use F32, F16, Q8_0 or Q4_0.");
+                $"Quantization level {options.QuantizationLevel} is not supported. Use F32, F16, Q8_0, Q4_0, a K-quant (Q2_K..Q8_K) or a supported IQ format.");
 
         using var fs = new FileStream(path, FileMode.Create, FileAccess.ReadWrite);
         using var writer = new BinaryWriter(fs, Encoding.UTF8, leaveOpen: false);

@@ -67,6 +67,43 @@ public sealed class GgufQuantizerTests
         AssertClose(attention, reader.ReadFloat32("blk.0.attn_q.weight"), 0.15f);
     }
 
+    [Theory]
+    [InlineData(QuantDType.IQ4_NL, 0.09)]
+    [InlineData(QuantDType.IQ4_XS, 0.09)]
+    [InlineData(QuantDType.IQ3_S, 0.16)]
+    [InlineData(QuantDType.IQ3_XXS, 0.22)]
+    public void QuantizeFixed_WritesRowPaddedIqEncoders(QuantDType target, double maxRelativeRms)
+    {
+        using var temp = new TempDirectory();
+        string source = Path.Combine(temp.Path, "source.gguf");
+        string destination = Path.Combine(temp.Path, $"{target}.gguf");
+        float[] attention = WriteSynthetic(
+            source,
+            ("blk.0.attn_q.weight", [64, 4]),
+            ("blk.0.ffn_down.weight", [256, 2]),
+            ("blk.0.attn_norm.weight", [32]));
+
+        GgufQuantizeResult result = GgufQuantizer.Quantize(source, destination, target);
+
+        ModelMetaData meta = GgufLoader.LoadMeta(destination);
+        Assert.Equal(target, Dtype(meta, "blk.0.attn_q.weight"));
+        Assert.Equal(target, Dtype(meta, "blk.0.ffn_down.weight"));
+        Assert.Equal(QuantDType.F16, Dtype(meta, "blk.0.attn_norm.weight"));
+        Assert.Equal(2, result.Counts[target]);
+        using var reader = new GgufTensorReader(destination);
+        float[] actual = reader.ReadFloat32("blk.0.attn_q.weight");
+        Assert.Equal(attention.Length, actual.Length);
+        double errSq = 0, sigSq = 0;
+        for (int i = 0; i < attention.Length; i++)
+        {
+            double e = attention[i] - actual[i];
+            errSq += e * e;
+            sigSq += attention[i] * attention[i];
+        }
+        double rel = Math.Sqrt(errSq / Math.Max(1e-30, sigSq));
+        Assert.True(rel < maxRelativeRms, $"{target}: relative weight RMS error {rel:P3} exceeds tolerance");
+    }
+
     [Fact]
     public void Quantize_RejectsTheSameSourceAndDestination()
     {

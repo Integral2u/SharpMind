@@ -770,14 +770,15 @@ static async Task<int> RunActivationMapAsync(string path, string[] args)
 }
 
 // `quantize <source> <dest> <target> [budgetMB]` re-encodes a GGUF. Targets:
-// q2k/q3k/q4k/q5k/q6k/q8k, q8_0/q4_0, f16, or blend (emb/head Q8_K, rest Q4_K).
-// A budget (MB) switches to variable quantization: the coarsest K-quant that fits.
+// q2k/q3k/q4k/q5k/q6k/q8k, iq4nl/iq4xs/iq3s/iq3xxs, q8_0/q4_0, f16, or
+// blend (emb/head Q8_K, rest Q4_K). A budget (MB) switches to variable
+// quantization: the coarsest K-quant that fits.
 static async Task<int> RunQuantizeAsync(string sourcePath, string[] args)
 {
     await Task.CompletedTask;
     if (args.Length < 4)
     {
-        Console.Error.WriteLine("usage: quantize <source.gguf> <dest.gguf> <q2k|q3k|q4k|q5k|q6k|q8k|q8_0|q4_0|f16|blend> [budgetMB]");
+        Console.Error.WriteLine("usage: quantize <source.gguf> <dest.gguf> <q2k|q3k|q4k|q5k|q6k|q8k|iq4nl|iq4xs|iq3s|iq3xxs|q8_0|q4_0|f16|blend> [budgetMB]");
         return 2;
     }
     string destination = Path.GetFullPath(args[2]);
@@ -790,6 +791,10 @@ static async Task<int> RunQuantizeAsync(string sourcePath, string[] args)
         "q5k" => QuantDType.Q5_K,
         "q6k" => QuantDType.Q6_K,
         "q8k" => QuantDType.Q8_K,
+        "iq4nl" => QuantDType.IQ4_NL,
+        "iq4xs" => QuantDType.IQ4_XS,
+        "iq3s" => QuantDType.IQ3_S,
+        "iq3xxs" => QuantDType.IQ3_XXS,
         "q8_0" => QuantDType.Q8_0,
         "q4_0" => QuantDType.Q4_0,
         "f16" => QuantDType.F16,

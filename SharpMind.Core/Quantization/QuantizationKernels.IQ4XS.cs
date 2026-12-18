@@ -13,7 +13,7 @@ namespace SharpMind.Core.Quantization;
 /// 32-value IQ4_NL block does; what differs is the 6-bit scale (biased by 32)
 /// and the 256-value super-block.
 ///
-/// Decode only: encoding needs the grid search <c>quantize_iq4_xs</c> does.
+/// Decoding lives here; encoding is implemented by <c>TensorQuantizer</c>.
 /// </summary>
 public static partial class QuantizationKernels
 {
