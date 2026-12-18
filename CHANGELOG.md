@@ -51,6 +51,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   (`resident` Full load): the model loaded 32 physical layers, ran all
   56 executions, and generated coherent text for the raw continuation prompt.
 
+- **GPU device kernels for 1-bit/ternary formats** - Added on-device
+  `DequantMatmul1Bit`/`DequantGather1Bit` kernels covering `Q1_0`, `Q2_0`,
+  `PTQ1_0`, `IQ1_S`, `IQ1_M`, `TQ1_0` and `TQ2_0`. The kernels reproduce the
+  CPU scalar block layouts (per-output-row block addressing with padded tail
+  support; the signed IQ1_S codebook is uploaded once as a device table and
+  shared by IQ1_S/IQ1_M) and include `GpuInferenceEngine.SupportedDtypes` so
+  non-looped low-bit models stay on the GPU instead of falling back per tensor
+  to the host path. Added GPU parity tests for matmul against
+  `VecDot*_Scalar`, gather against the CPU `Read*_Scalar` decoders, and
+  fallback reporting; remaining host-routed examples are `IQ4_NL`/`Q8_1`.
+  Looped models remain CPU-only as before.
+
 - **Practical IQ quantization encoders** - `TensorQuantizer` can now encode
   `IQ4_NL`, `IQ4_XS`, `IQ3_S` and `IQ3_XXS` in addition to F16/F32, Q4_0/Q8_0
   and the K-quants (`Q2_K..Q8_K`), so `SmmQuantizer`, `GgufQuantizer`,
