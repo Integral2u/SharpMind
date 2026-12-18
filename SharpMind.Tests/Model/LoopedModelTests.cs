@@ -1,5 +1,6 @@
 using SharpMind.Core;
 using SharpMind.Core.Memory;
+using SharpMind.Core.Quantization;
 using SharpMind.Core.Tensors;
 using SharpMind.Inference;
 using SharpMind.Model;
@@ -198,7 +199,36 @@ public class LoopedModelTests
     }
 
     [Fact]
-    public void LoopedConfig_RoundTripsThroughSmmAndGgufConversion()
+    public async Task LoopedModel_GeneratorVariants_GenerateOnCpu()
+    {
+        var config = TinyLoopConfig;
+        using var model = BuildTinyLoopModel(config);
+        var tokens = new List<string> { "[UNK]", "[BOS]", "[EOS]" };
+        for (int b = 0; b < 256; b++) tokens.Add(Vocabulary.ByteTokenString(b));
+        var tokenizer = Tokenizer.FromGguf([.. tokens], merges: null, tokenTypes: null, bosId: -1, eosId: -1);
+        var generation = new GenerationConfig { MaxNewTokens = 4 };
+
+        using (var speculative = new SpeculativeGenerator<KVCacherBuilder>(
+            model, tokenizer, addBos: false, addEos: false, seed: 1))
+        {
+            int fragments = 0;
+            await foreach (var fragment in speculative.GenerateFromTokensAsync([1, 2, 3, 4], generation: generation))
+                if (fragment.Length > 0) fragments++;
+            Assert.True(fragments > 0);
+        }
+
+        using (var medusa = new MedusaGeneratorBuilder<KVCacherBuilder>().CreateGenerator(
+            model, tokenizer, addBos: false, addEos: false, caches: null, seed: 1))
+        {
+            int fragments = 0;
+            await foreach (var fragment in medusa.GenerateFromTokensAsync([1, 2, 3, 4], generation: generation))
+                if (fragment.Length > 0) fragments++;
+            Assert.True(fragments > 0);
+        }
+    }
+
+    [Fact]
+    public async Task LoopedConfig_RoundTripsThroughSmmAndGgufConversion()
     {
         var config = TinyLoopConfig with { SkipLoopFinalNorm = true };
         var sharp = config.ForModel(HardwareTier.Scalar);
@@ -230,10 +260,30 @@ public class LoopedModelTests
             Assert.True(ggufCfg.SkipLoopFinalNorm);
 
             GgufToSmmConverter.Convert(gguf, smmAgain);
-            var roundTrip = SmmLoader.LoadConfig(SmmLoader.LoadMeta(smmAgain));
+            var loadedMeta = SmmLoader.LoadMeta(smmAgain);
+            var roundTrip = SmmLoader.LoadConfig(loadedMeta);
             Assert.NotNull(roundTrip);
             Assert.Equal(4, roundTrip!.NumLoops);
             Assert.True(roundTrip.SkipLoopFinalNorm);
+
+            // The reloaded SMM config must drive a real looped transformer, not
+            // just deserialize: load its weights and generate with logical caches.
+            var loadedTokenizer = SmmLoader.LoadTokenizerFromMeta(loadedMeta)
+                ?? throw new InvalidOperationException("SMM tokenizer missing");
+            var loadedSharp = roundTrip.ForModel(HardwareTier.Scalar);
+            var loadedMapping = loadedSharp.ToJigSawMapping();
+            using var loadedWeights = ModelFactory.CreateWeights(
+                roundTrip, loadedSharp, QuantizationFactory.Create(loadedMapping), smmAgain,
+                LoadMode.Full, quantizedResident: true, maxParallelLoadDegree: 1);
+            loadedWeights.InitializeWeights();
+            using var loadedModel = ModelFactory.CreateTransformer(loadedWeights, loadedSharp, loadedMapping);
+            using var loadedGenerator = new StandardGenerator<KVCacherBuilder>(
+                loadedModel, loadedTokenizer, addBos: false, addEos: false, seed: 1);
+            int fragments = 0;
+            await foreach (var fragment in loadedGenerator.GenerateFromTokensAsync(
+                [1, 2, 3, 4], generation: new GenerationConfig { MaxNewTokens = 4 }))
+                if (fragment.Length > 0) fragments++;
+            Assert.True(fragments > 0);
         }
         finally
         {
