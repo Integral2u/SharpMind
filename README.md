@@ -537,9 +537,11 @@ weights and an independent KV-cache slot per loop/layer pair. SharpMind reads
 the loop count and Nanbeige's `skip_loop_final_norm` flag, maps the post-attention
 and post-FFN sandwich norms onto the existing post-norm blocks, and applies the
 shared final norm between loops. `ModelConfig.NumLogicalLayers` is the runtime
-cache count; `NumLayers` remains the physical block count. Looped inference is
-CPU-only in this pass: streaming weight loading, GPU inference and training
-report a clear unsupported-model message.
+cache count; `NumLayers` remains the physical block count. The decoder rewinds
+its workspace scratch after each logical layer, so looped models reuse one
+layer's scratch instead of scaling workspace memory by the loop count. Looped
+inference is CPU-only in this pass: streaming weight loading, GPU inference and
+training report a clear unsupported-model message.
 
 ---
 

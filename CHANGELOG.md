@@ -16,12 +16,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   apply the shared final norm between loops, and Nanbeige's
   `skip_loop_final_norm` suppresses the intermediate norm. All runtime cache
   allocations (standard, batched, Medusa, server sessions and warm-up) size by
-  `NumLogicalLayers`. Verified against llama.cpp (patched Ouro build and
-  upstream Nanbeige support) on `Ouro-1.4B-Q4_K_M` (`ouro.num_loops=4`,
-  argmax identical, mean logit delta `0.11`) and
+  `NumLogicalLayers`. The decoder rewinds workspace scratch after each logical
+  layer and the generators/server warm-up size the workspace for one layer, so
+  looped models no longer multiply workspace memory by the loop count (Ouro's
+  workspace is ~100 MB instead of 2.5 GB and no longer trips the
+  `BigWorkspace` > `int.MaxValue` guard). Verified against llama.cpp (patched
+  Ouro build and upstream Nanbeige support) on `Ouro-1.4B-Q4_K_M`
+  (`ouro.num_loops=4`, argmax identical, mean logit delta `0.11`) and
   `Nanbeige4.2-3B-Q4_K_M` (`num_loops=2`, argmax identical, mean delta `0.17`,
-  expected Q4_K activation-quantization difference). Streaming weight loading,
-  GPU inference and training reject looped models with a clear message.
+  expected Q4_K activation-quantization difference); both now generate text
+  through `StandardGenerator` in the production CPU path. Streaming weight
+  loading, GPU inference and training reject looped models with a clear
+  message.
 
 - **Sub-1-bit and ternary quantization kernels** - Q1_0 now follows the
   canonical 128-element sign block (`d[2]+qs[16]=18B`), and Q2_0 (`d[2]+qs[16]=18B`,
@@ -32,9 +38,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   word and per-subblock scales/deltas, TQ1_0's wrapped base-3 digits, TQ2_0's
   trailing scale); all 1-bit/ternary decoders now match `ggml_get_type_traits`
   bit-for-bit and their AVX2/FMA kernels match decoded float dot products.
-  Verified end to end against llama.cpp on real Unsloth UD-IQ1_S/IQ1_M and
-  Qwen3.5-Q1_0 GGUFs; isolated `M=1` matmul improves ~7.8x (Q1_0), ~3.7x
-  (Q2_0), ~1.5x (IQ1_S/IQ1_M/TQ2_0/PTQ1_0) and ~1.3x (TQ1_0) over scalar.
+  Verified on real Unsloth UD-IQ1_S/IQ1_M and Qwen3.5-Q1_0 GGUFs: every tensor
+  of the UD-IQ1_S file decodes bit-for-bit against `ggml`, Qwen3.5-Q1_0 greedy
+  tokens match llama.cpp, and the low-bit files load and generate through
+  `StandardGenerator` (token quality degrades at these bit rates); isolated
+  `M=1` matmul improves ~7.8x (Q1_0), ~3.7x (Q2_0), ~1.5x
+  (IQ1_S/IQ1_M/TQ2_0/PTQ1_0) and ~1.3x (TQ1_0) over scalar.
 
 - **GPU accuracy harness and model-scale kernel tests** - `tools/GpuAccuracy`
   compares CPU and GPU logits on real GGUFs in separate processes, with
@@ -212,6 +221,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   path.
 
 ### Fixed
+
+- **Looped-model workspace overflow** - `StandardGenerator`, `BatchedGenerator`,
+  `MedusaGenerator` and server warm-up no longer request a workspace sized for
+  every logical layer of a looped model. `DecoderArch` rewinds the bump
+  allocator to a per-layer checkpoint (`IWorkspace.Restore`, with a default
+  method for custom workspaces), so Ouro's 24 x 4 logical stack reuses one
+  layer's scratch instead of allocating 2.5 GB and throwing
+  `OutOfMemoryException: BigWorkspace ... exceeds int.MaxValue`.
 
 - **Qwen3-VL rotary convention** - `qwen3vl`/`qwen3vlmoe` now use the NeoX
   `(d, d + ropeDim/2)` pairing instead of the adjacent default. The previous
