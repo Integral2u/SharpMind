@@ -2,6 +2,7 @@ using System.Text;
 using SharpMind.Core.Tensors;
 using SharpMind.Model.Config;
 using SharpMind.Model.Format;
+using SharpMind.Model.Speech;
 using SharpMind.Tokenization;
 
 namespace SharpMind.Model.Audio;
@@ -15,8 +16,11 @@ namespace SharpMind.Model.Audio;
 /// in its host and disposes it separately. It does own the projector reader and
 /// the speech encoder.
 /// </summary>
-public sealed class Lfm3AudioRuntime : IDisposable
+public sealed class Lfm3AudioRuntime : IAsrRuntime
 {
+    /// <summary>Sample rate expected by <see cref="Transcribe"/>.</summary>
+    public const int InputSampleRate = 16_000;
+
     private const int DefaultAudioTokenId = 125031;
 
     private readonly Transformer _model;
@@ -26,6 +30,7 @@ public sealed class Lfm3AudioRuntime : IDisposable
     private readonly Lfm3AudioEncoder _encoder;
     private readonly bool _ownsModel;
     private readonly int _audioTokenId;
+    private SileroVad? _vad;
     private bool _disposed;
 
     public Lfm3AudioRuntime(
@@ -50,6 +55,23 @@ public sealed class Lfm3AudioRuntime : IDisposable
         _encoder = new Lfm3AudioEncoder(_reader);
         _ownsModel = ownsModel;
         _audioTokenId = ResolveAudioTokenId(tokenizer);
+        _vad = SileroVad.TryOpenNextTo(projectorPath);
+    }
+
+    /// <summary>
+    /// Optional VAD attached to the structured transcription path. The
+    /// constructor attaches one found beside the projector (or its parent
+    /// folder, or <c>SHARPMIND_VAD</c>); set to null to disable the default.
+    /// </summary>
+    public SileroVad? Vad
+    {
+        get => _vad;
+        set
+        {
+            if (ReferenceEquals(_vad, value)) return;
+            _vad?.Dispose();
+            _vad = value;
+        }
     }
 
     /// <summary>
@@ -61,6 +83,8 @@ public sealed class Lfm3AudioRuntime : IDisposable
 
     /// <summary>Seconds of overlap between transcription windows.</summary>
     public int OverlapSeconds { get; init; } = 2;
+
+    int IAsrRuntime.SampleRate => InputSampleRate;
 
     /// <summary>True when the projector exposes the LFM3-Audio encoder tensors.</summary>
     public static bool IsAudioProjector(string path)
@@ -120,7 +144,7 @@ public sealed class Lfm3AudioRuntime : IDisposable
         int maxNewTokens = 256,
         CancellationToken cancellationToken = default)
     {
-        float[] samples = WavFile.ReadMono(path, 16000);
+        float[] samples = WavFile.ReadMono(path, InputSampleRate);
         return Transcribe(samples, language, maxNewTokens, cancellationToken);
     }
 
@@ -132,7 +156,7 @@ public sealed class Lfm3AudioRuntime : IDisposable
         CancellationToken cancellationToken = default)
     {
         using var stream = new MemoryStream(wav.ToArray(), writable: false);
-        float[] samples = WavFile.ReadMono(stream, 16000);
+        float[] samples = WavFile.ReadMono(stream, InputSampleRate);
         return Transcribe(samples, language, maxNewTokens, cancellationToken);
     }
 
@@ -149,7 +173,7 @@ public sealed class Lfm3AudioRuntime : IDisposable
         if (OverlapSeconds < 0 || OverlapSeconds >= ChunkSeconds)
             throw new InvalidOperationException("OverlapSeconds must be between 0 and ChunkSeconds.");
 
-        const int rate = 16_000;
+        const int rate = InputSampleRate;
         int window = ChunkSeconds * rate;
         if (samples.Length <= window)
             return TranscribeWindow(samples, language, maxNewTokens, cancellationToken);
@@ -166,6 +190,68 @@ public sealed class Lfm3AudioRuntime : IDisposable
         }
 
         return MergeTranscripts(parts);
+    }
+
+    /// <summary>
+    /// Transcribes with the structured result. The audio-LLM decoder does not
+    /// expose frame alignments, so <see cref="TranscriptionResult.Words"/> is
+    /// empty and one segment spans the input.
+    /// </summary>
+    public TranscriptionResult Transcribe(ReadOnlySpan<float> samples, AsrOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        if (options.Vad && _vad is not null)
+            return TranscribeWithVad(samples, options);
+
+        string text = Transcribe(samples, options.Language, options.MaxNewTokens);
+        return TranscriptionResult.FromText(
+            text, options.Language, samples.Length / (double)InputSampleRate);
+    }
+
+    private TranscriptionResult TranscribeWithVad(ReadOnlySpan<float> samples, AsrOptions options)
+    {
+        using SileroVad vad = _vad!.Fork();
+        IReadOnlyList<VadSegment> speech = vad.DetectSpeech(samples, options.VadOptions);
+        if (speech.Count == 0)
+            return new TranscriptionResult
+            {
+                Text = "",
+                Language = options.Language,
+                IsSpeech = false,
+            };
+
+        int pad = InputSampleRate / 10;
+        int start = Math.Max(0, (int)(speech[0].StartSeconds * InputSampleRate) - pad);
+        int end = Math.Min(samples.Length, (int)(speech[^1].EndSeconds * InputSampleRate) + pad);
+        if (end <= start) return TranscriptionResult.Empty;
+
+        string text = Transcribe(
+            samples.Slice(start, end - start), options.Language, options.MaxNewTokens);
+        if (string.IsNullOrWhiteSpace(text)) return TranscriptionResult.Empty;
+
+        return new TranscriptionResult
+        {
+            Text = text,
+            Segments = [new AsrSegment(text.Trim(), start / (double)InputSampleRate,
+                end / (double)InputSampleRate)],
+            Language = options.Language,
+            IsSpeech = true,
+        };
+    }
+
+    public TranscriptionResult TranscribeWav(string path, AsrOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        float[] samples = WavFile.ReadMono(path, InputSampleRate);
+        return Transcribe(samples, options);
+    }
+
+    public TranscriptionResult TranscribeWav(ReadOnlySpan<byte> wav, AsrOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        using var stream = new MemoryStream(wav.ToArray(), writable: false);
+        float[] samples = WavFile.ReadMono(stream, InputSampleRate);
+        return Transcribe(samples, options);
     }
 
     /// <summary>
@@ -367,6 +453,8 @@ public sealed class Lfm3AudioRuntime : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _vad?.Dispose();
+        _vad = null;
         _encoder.Dispose();
         _reader.Dispose();
         if (_ownsModel) _model.Dispose();

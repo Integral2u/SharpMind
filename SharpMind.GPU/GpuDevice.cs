@@ -111,8 +111,13 @@ public sealed class GpuDevice : IDisposable
         Accelerator? acc = null;
         try
         {
-            if (!preferCpu && ctx.GetCudaDevices().Count > 0) acc = ctx.GetCudaDevice(0).CreateCudaAccelerator(ctx);
-            else if (!preferCpu && ctx.GetCLDevices().Count > 0) acc = ctx.GetCLDevice(0).CreateCLAccelerator(ctx);
+            bool forceOpenCl = string.Equals(
+                Environment.GetEnvironmentVariable("SHARPMIND_GPU_BACKEND"), "opencl",
+                StringComparison.OrdinalIgnoreCase);
+            if (!preferCpu && !forceOpenCl && ctx.GetCudaDevices().Count > 0)
+                acc = ctx.GetCudaDevice(0).CreateCudaAccelerator(ctx);
+            else if (!preferCpu && ctx.GetCLDevices().Count > 0)
+                acc = ctx.GetCLDevice(0).CreateCLAccelerator(ctx);
             else acc = ctx.GetPreferredDevice(preferCPU: true).CreateAccelerator(ctx);
             return new GpuDevice(ctx, acc);
         }
@@ -180,7 +185,10 @@ public sealed class GpuDevice : IDisposable
         _tiled = GemmKernels.Load(acc);
         _gemmTile = GemmKernels.PickTile(acc.MaxNumThreadsPerGroup);
         string blas = "tiled16";
-        if (acc is CudaAccelerator cuda)
+        bool forceTiled = string.Equals(
+            Environment.GetEnvironmentVariable("SHARPMIND_GPU_NO_CUBLAS"), "1",
+            StringComparison.Ordinal);
+        if (acc is CudaAccelerator cuda && !forceTiled)
         {
             NativeResolver.Install();
             try
@@ -200,6 +208,7 @@ public sealed class GpuDevice : IDisposable
                 throw;
             }
         }
+        if (forceTiled) blas = "tiled16 (forced)";
         Description = $"[{acc.AcceleratorType}] {acc.Name}, {acc.MemorySize >> 20} MB, {blas}";
     }
 
@@ -255,6 +264,7 @@ public sealed class GpuDevice : IDisposable
         if (_disposed) return;
         _disposed = true;
         if (_cublas != IntPtr.Zero) Cublas.Destroy(_cublas);
+        Kernels.Dispose();
         Accelerator.Dispose();
         _context.Dispose();
     }

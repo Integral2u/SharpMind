@@ -349,16 +349,20 @@ public sealed class GpuInferenceEngine : IInferenceEngine
     /// <see cref="CheckSupported(ModelMetaData, ModelConfig, SharpMindConfig)"/> gate, and
     /// <see cref="DescribeCpuFallback(ModelMetaData, ModelConfig, SharpMindConfig)"/>. F32 layers use
     /// the ordinary GEMM (the raw bytes are a full float weight); the block quants and K-quants run
-    /// the on-device dequant matmul/gather. Dtypes absent here (notably Q8_K, whose block holds an
-    /// F32 scale ILGPU device code cannot reinterpret, and the deferred dtypes with no kernel at all)
-    /// are not refused: a block linear in such a quant falls back per-tensor to the host
+    /// the on-device dequant matmul/gather. Dtypes absent here (F16 and the deferred dtypes with no
+    /// kernel at all) are not refused: a block linear in such a quant falls back per-tensor to the host
     /// <see cref="SharpMind.Model.Layers.InferenceLinearLayer"/> forward, which handles every quant the
     /// CPU transformer runs.
     /// </summary>
     public static readonly IReadOnlySet<QuantDType> SupportedDtypes = new HashSet<QuantDType>
     {
-        QuantDType.F32, QuantDType.Q8_0, QuantDType.Q4_0, QuantDType.Q4_1, QuantDType.Q5_0, QuantDType.Q5_1,
+        QuantDType.F32, QuantDType.F16, QuantDType.BF16, QuantDType.MXFP4,
+        QuantDType.Q8_0, QuantDType.Q4_0, QuantDType.Q4_1, QuantDType.Q5_0, QuantDType.Q5_1,
         QuantDType.Q2_K, QuantDType.Q3_K, QuantDType.Q4_K, QuantDType.Q5_K, QuantDType.Q6_K,
+        QuantDType.Q8_K, QuantDType.IQ4_XS,
+        QuantDType.IQ2_XXS, QuantDType.IQ2_XS, QuantDType.IQ3_XXS, QuantDType.IQ2_S, QuantDType.IQ3_S,
+        QuantDType.Q1_0, QuantDType.Q2_0, QuantDType.PTQ1_0,
+        QuantDType.IQ1_S, QuantDType.IQ1_M, QuantDType.TQ1_0, QuantDType.TQ2_0,
     };
 
     /// <summary>True for the quant dtypes with an on-device dequant matmul/gather kernel
@@ -372,8 +376,15 @@ public sealed class GpuInferenceEngine : IInferenceEngine
     /// K-quant kernels would mis-index it. Those tensors use the host layer, which
     /// pads the input row instead.
     /// </summary>
-    private static bool NeedsHostDequant(int rowLength, QuantDType dtype)
+    internal static bool NeedsHostDequant(int rowLength, QuantDType dtype)
     {
+        // The 1-bit/ternary kernels use per-output-row block addressing (nBlocks =
+        // ceil(row/qk)) just like the 32-block formats, so padded GGUF tails are
+        // addressed correctly without a host fallback.
+        if (Kernels.QuantMatmulKernels.IsOneBit(dtype)) return false;
+        if (dtype is QuantDType.F16 or QuantDType.BF16 or QuantDType.MXFP4)
+            return rowLength % Kernels.QuantMatmulKernels.QK != 0;
+
         int block = QuantizationOps.GetBlockSize(dtype);
         return block == 256 && rowLength % block != 0;
     }
@@ -420,6 +431,7 @@ public sealed class GpuInferenceEngine : IInferenceEngine
         string Why(string s) => $"GPU inference engine (M0) does not support {s}; use CPU inference, which does.";
 
         if (modelConfig.NumLayers <= 0) { reason = Why("a model without blocks"); return false; }
+        if (modelConfig.IsLooped) { reason = Why("looped models (num_loops > 1)"); return false; }
         if (modelConfig.PositionalEncoding is not (PositionalEncoding.RoPE or PositionalEncoding.NoPE)) { reason = Why($"positional encoding {modelConfig.PositionalEncoding}"); return false; }
         if (config.Ffn == FfnKind.MoE) { reason = Why("MoE"); return false; }
         if (config.Ffn == FfnKind.Dense)
@@ -468,6 +480,7 @@ public sealed class GpuInferenceEngine : IInferenceEngine
         var c = model.Config;
         static string Why(string s) => $"GPU inference engine (M0) does not support {s}; use CPU inference, which does.";
         if (c.PositionalEncoding is not (PositionalEncoding.RoPE or PositionalEncoding.NoPE)) throw new NotSupportedException(Why($"positional encoding {c.PositionalEncoding}"));
+        if (c.IsLooped) throw new NotSupportedException(Why("looped models (num_loops > 1)"));
         if (config.Ffn == FfnKind.MoE) throw new NotSupportedException(Why("MoE"));
         if (model.QuantAwareTrainingTarget is not null and not Core.Quantization.QuantDType.F32) throw new NotSupportedException(Why("a quantized model — dequantize first (LoadMode.Full)"));
         if (config.Ffn == FfnKind.Dense)

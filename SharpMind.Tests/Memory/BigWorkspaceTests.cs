@@ -43,4 +43,34 @@ public sealed class BigWorkspaceTests
         Assert.Throws<OutOfMemoryException>(() =>
             ws.Rent<float>(new ReadOnlySpan<int>([128]))); // 512 bytes > 128
     }
+
+    [Fact]
+    public void Restore_RewindsBumpOffsetAndRejectsInvalidOffsets()
+    {
+        using var ws = new Workspace(1024);
+        ws.Rent<float>(new ReadOnlySpan<int>([16]));
+        long mark = ws.UsedBytes;
+        ws.Rent<float>(new ReadOnlySpan<int>([16]));
+        Assert.True(ws.UsedBytes > mark);
+
+        ws.Restore(mark);
+        Assert.Equal(mark, ws.UsedBytes);
+
+        ws.Rent<float>(new ReadOnlySpan<int>([16]));
+        Assert.Equal(mark + 64, ws.UsedBytes);
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => ws.Restore(-1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => ws.Restore(ws.UsedBytes + 1));
+    }
+
+    [Fact]
+    public void BigWorkspace_Restore_RewindsBumpOffset()
+    {
+        using var ws = new BigWorkspace(1024);
+        ws.Rent<float>(new ReadOnlySpan<int>([8]));
+        long mark = ws.UsedBytes;
+        ws.Rent<float>(new ReadOnlySpan<int>([8]));
+        ws.Restore(mark);
+        Assert.Equal(mark, ws.UsedBytes);
+    }
 }

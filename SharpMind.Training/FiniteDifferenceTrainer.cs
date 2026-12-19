@@ -54,6 +54,10 @@ public sealed class FiniteDifferenceTrainer
         ArgumentNullException.ThrowIfNull(model);
         ArgumentNullException.ThrowIfNull(batches);
         ArgumentNullException.ThrowIfNull(optimizer);
+        if (model.Config.IsLooped)
+            throw new NotSupportedException(
+                "Training a looped model is not supported; the shared weights would need " +
+                "gradients accumulated across every loop. Load it for inference instead.");
         _model = model;
         _batches = batches;
         _optimizer = optimizer;

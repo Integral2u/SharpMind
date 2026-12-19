@@ -8,15 +8,20 @@ namespace SharpMind.Core.Quantization;
 /// with what GGUF stores for the same dtype.
 ///
 /// Supported targets: <see cref="QuantDType.F32"/> (passthrough),
-/// <see cref="QuantDType.F16"/> (always safe), and the block formats
-/// <see cref="QuantDType.Q8_0"/> / <see cref="QuantDType.Q4_0"/>.
+/// <see cref="QuantDType.F16"/> (always safe), the legacy block formats
+/// <see cref="QuantDType.Q8_0"/> / <see cref="QuantDType.Q4_0"/>, the
+/// K-quants Q2_K..Q8_K, and the practical I-quants
+/// <see cref="QuantDType.IQ4_NL"/>, <see cref="QuantDType.IQ4_XS"/>,
+/// <see cref="QuantDType.IQ3_XXS"/> and <see cref="QuantDType.IQ3_S"/>.
 ///
-/// The block formats are only layout-correct when every tensor dimension is a
-/// multiple of the block size (32): the quantized forward kernels group
-/// weights per output column, the byte-count helpers group per row, and the
-/// two only agree when the whole flattened buffer splits into aligned 32-blocks.
-/// <see cref="Quantize"/> enforces this and throws otherwise — the safe
-/// fallback for odd-sized tensors is F32 or F16.
+/// The legacy Q4_0/Q8_0 block formats are only layout-correct when every tensor
+/// dimension is a multiple of the block size (32): the quantized forward
+/// kernels group weights per output column, the byte-count helpers group per
+/// row, and the two only agree when the whole flattened buffer splits into
+/// aligned 32-blocks. The K-quant and IQ encoders flatten blocks across the
+/// buffer (256 values for IQ3/IQ4_XS, 32 for IQ4_NL) and reject lengths that
+/// do not fill the final block; the safe fallback for odd-sized tensors is F32
+/// or F16.
 /// </summary>
 public static partial class TensorQuantizer
 {
@@ -30,7 +35,9 @@ public static partial class TensorQuantizer
             or QuantDType.Q3_K or QuantDType.Q3_K_S or QuantDType.Q3_K_M or QuantDType.Q3_K_L
             or QuantDType.Q4_K or QuantDType.Q4_K_S or QuantDType.Q4_K_M
             or QuantDType.Q5_K or QuantDType.Q5_K_S or QuantDType.Q5_K_M
-            or QuantDType.Q6_K or QuantDType.Q6_K_S or QuantDType.Q8_K => true,
+            or QuantDType.Q6_K or QuantDType.Q6_K_S or QuantDType.Q8_K
+            or QuantDType.IQ4_NL or QuantDType.IQ4_XS
+            or QuantDType.IQ3_XXS or QuantDType.IQ3_S => true,
         _ => false,
     };
 
@@ -53,8 +60,12 @@ public static partial class TensorQuantizer
             QuantDType.Q5_K or QuantDType.Q5_K_S or QuantDType.Q5_K_M => WriteKQ5(values),
             QuantDType.Q6_K or QuantDType.Q6_K_S => WriteKQ6(values),
             QuantDType.Q8_K => WriteKQ8(values),
+            QuantDType.IQ4_NL => WriteIq4Nl(values),
+            QuantDType.IQ4_XS => WriteIq4Xs(values),
+            QuantDType.IQ3_XXS => WriteIq3(values, useIq3S: false),
+            QuantDType.IQ3_S => WriteIq3(values, useIq3S: true),
             _ => throw new NotSupportedException(
-                $"Quantization to {dtype} is not supported. Use F32, F16, Q8_0, Q4_0 or a K-quant (Q2_K..Q8_K).")
+                $"Quantization to {dtype} is not supported. Use F32, F16, Q8_0, Q4_0, a K-quant (Q2_K..Q8_K) or a supported IQ format.")
         };
     }
 

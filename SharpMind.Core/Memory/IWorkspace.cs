@@ -20,6 +20,15 @@ public interface IWorkspace : IDisposable
     /// </summary>
     void Reset();
 
+    /// <summary>
+    /// Rewinds the bump offset to a value previously reported by
+    /// <see cref="UsedBytes"/>, releasing everything rented after it while
+    /// keeping earlier tensors (such as the residual stream) intact.
+    /// Implementations that cannot rewind throw <see cref="NotSupportedException"/>.
+    /// </summary>
+    void Restore(long usedBytes) => throw new NotSupportedException(
+        $"{GetType().Name} does not support restoring its workspace offset.");
+
     long UsedBytes { get; }
     long CapacityBytes { get; }
     float UsagePercentage { get; }

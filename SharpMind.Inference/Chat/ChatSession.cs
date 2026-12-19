@@ -264,7 +264,7 @@ public sealed class ChatSession<T, K> : IChatSession where K : IKVCacheBuilder, 
         _generator = _generatorFactory?.Invoke()
             ?? (_engine is null
                 ? CreateBuilderGenerator(_caches, _maxCacheLen)
-                : new EngineGenerator<K>(_engine, _tokenizer, _addBos, _addEos, _model.Config.NumLayers, _seed));
+                : new EngineGenerator<K>(_engine, _tokenizer, _addBos, _addEos, _model.Config.NumLogicalLayers, _seed));
         ArgumentNullException.ThrowIfNull(_generator);
         // Chunked-prefill progress: queued on the calling thread during the
         // generator's synchronous prefill phase, then drained into
@@ -332,7 +332,7 @@ public sealed class ChatSession<T, K> : IChatSession where K : IKVCacheBuilder, 
         if (canRestore && _pendingKvCacheSnapshot is { } cached)
         {
             bool shapeMatches = _hasEngine
-                ? cached.Layers.Count == _model.Config.NumLayers
+                ? cached.Layers.Count == _model.Config.NumLogicalLayers
                 : cached.Layers.Count == (ActiveCaches?.Length ?? 0);
 
             if (shapeMatches)

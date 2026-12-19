@@ -27,6 +27,7 @@ using System.Text.Json.Nodes;
 //   dotnet run --project tools/GgufSmokeProbe -- widebytebench [q4_0|q2_k] [K=2048] [N=4864] [iters=2000] [chunks=1] [nopair]
 //   dotnet run --project tools/GgufSmokeProbe -- stages <file> ["prompt"] [warmup=16] [measure=48] [full] [resident] [serialmm] [window N]
 //   dotnet run --project tools/GgufSmokeProbe -- ttft <file> ["prompt"] [prebuild] [streaming] [resident] [serialmm]
+//   dotnet run --project tools/GgufSmokeProbe -- conformer-asr <model.gguf> <wav>[,<seconds>] [...] [lang=xx] [maxtokens=N]
 //   dotnet run --project tools/GgufSmokeProbe -- bind <file>
 //   dotnet run --project tools/GgufSmokeProbe -- cmp  <fileA> <fileB> <tensor>
 //   dotnet run --project tools/GgufSmokeProbe -- ref  <file> [prompt | @promptfile]
@@ -192,6 +193,18 @@ if (mode == "asr-ablate")
 if (mode == "asr-runtime")
     return await RunAsrRuntimeAsync(path, args);
 
+if (mode == "conformer-asr")
+    return RunConformerAsr(path, args);
+
+if (mode == "conformer-stream")
+    return RunConformerStream(path, args);
+
+if (mode == "conformer-enc")
+    return RunConformerEnc(path, args);
+
+if (mode == "conformer-mmbench")
+    return RunConformerMatMulBench(path);
+
 if (mode == "tts-runtime")
     return await RunTtsRuntimeAsync(path, args);
 
@@ -263,6 +276,254 @@ static async Task<int> RunAsrRuntimeAsync(string backbonePath, string[] args)
     string transcript = runtime.TranscribeWav(wavPath, "English", 32);
     watch.Stop();
     Console.WriteLine($"ASR-RUNTIME ({watch.Elapsed.TotalSeconds:F1}s): {transcript}");
+    return 0;
+}
+
+// `conformer-asr <model.gguf> <wav>[,<seconds>] [...] [lang=xx] [maxtokens=N]`
+// loads the Nemotron FastConformer-RNNT runtime once and transcribes each WAV,
+// optionally truncating it to the given number of seconds (prefix debugging).
+static int RunConformerAsr(string modelPath, string[] args)
+{
+    if (args.Length < 3)
+    {
+        Console.Error.WriteLine("usage: conformer-asr <model.gguf> <wav>[,<seconds>] [...] [lang=xx] [maxtokens=N] [ctc]");
+        return 2;
+    }
+
+    string language = "en-US";
+    int maxTokens = 256;
+    bool useCtc = false;
+    var specs = new List<(string Path, double Seconds)>();
+    for (int i = 2; i < args.Length; i++)
+    {
+        string a = args[i];
+        if (a.StartsWith("lang=", StringComparison.OrdinalIgnoreCase)) { language = a[5..]; continue; }
+        if (a.Equals("ctc", StringComparison.OrdinalIgnoreCase)) { useCtc = true; continue; }
+        if (a.StartsWith("maxtokens=", StringComparison.OrdinalIgnoreCase) && int.TryParse(a[11..], out int mt))
+        {
+            maxTokens = mt;
+            continue;
+        }
+
+        string file = a;
+        double seconds = 0;
+        int comma = a.LastIndexOf(',');
+        if (comma > 1 && double.TryParse(a[(comma + 1)..], out double sec))
+        {
+            seconds = sec;
+            file = a[..comma];
+        }
+        specs.Add((Path.GetFullPath(file), seconds));
+    }
+
+    var load = System.Diagnostics.Stopwatch.StartNew();
+    using var runtime = new SharpMind.Model.Asr.ConformerAsrRuntime(modelPath);
+    if (useCtc) runtime.DecodeMode = SharpMind.Model.Asr.AsrDecodeMode.Ctc;
+    Console.WriteLine($"CONFORMER load {load.Elapsed.TotalSeconds:F1}s  d_model={runtime.Config.DModel} " +
+        $"layers={runtime.Config.NumLayers} vocab={runtime.Config.VocabSize} lang={language}  " +
+        $"heap={GC.GetTotalMemory(false) / 1048576.0:F0}MB ws={Environment.WorkingSet / 1048576.0:F0}MB " +
+        $"q8={(SharpMind.Model.Asr.ConformerAsrRuntime.QuantizedWeightsSupported ? "on" : "off")}");
+
+    foreach (var (wavPath, seconds) in specs)
+    {
+        if (!File.Exists(wavPath)) { Console.Error.WriteLine($"file not found: {wavPath}"); return 1; }
+        float[] pcm = SharpMind.Model.Audio.WavFile.ReadMono(wavPath, runtime.SampleRate);
+        if (seconds > 0 && seconds * runtime.SampleRate < pcm.Length)
+            Array.Resize(ref pcm, (int)(seconds * runtime.SampleRate));
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        (string text, var words) = runtime.TranscribeWithWords(pcm, language, maxTokens);
+        Console.WriteLine(
+            $"CONFORMER {Path.GetFileName(wavPath)} ({pcm.Length / (double)runtime.SampleRate:F2}s audio, " +
+            $"{sw.Elapsed.TotalSeconds:F1}s compute): {text}");
+        Console.WriteLine("  words: " + string.Join(" ", words.Select(w => $"{w.Text}@{w.StartSeconds:F2}")));
+    }
+    return 0;
+}
+
+// `conformer-stream <model.gguf> <wav> [lang] [group=1] [feedSeconds=0.1]`
+// drives the cache-aware streaming session in real-time-sized feeds and prints
+// every transcript update with the wall-clock time that produced it.
+static int RunConformerStream(string modelPath, string[] args)
+{
+    if (args.Length < 3)
+    {
+        Console.Error.WriteLine("usage: conformer-stream <model.gguf> <wav> [lang] [group=1] [feedSeconds=0.1]");
+        return 2;
+    }
+
+    string wavPath = Path.GetFullPath(args[2]);
+    string language = args.Length > 3 ? args[3] : "en-US";
+    int group = args.Length > 4 && int.TryParse(args[4], out int g) ? g : 1;
+    double feedSeconds = args.Length > 5 && double.TryParse(args[5], out double fs) ? fs : 0.1;
+
+    var load = System.Diagnostics.Stopwatch.StartNew();
+    using var runtime = new SharpMind.Model.Asr.ConformerAsrRuntime(modelPath);
+    float[] pcm = SharpMind.Model.Audio.WavFile.ReadMono(wavPath, runtime.SampleRate);
+    using var session = runtime.StartStreaming(language, group);
+    session.Profile = true;
+    Console.WriteLine($"CONFORMER-STREAM load {load.Elapsed.TotalSeconds:F1}s  {pcm.Length / (double)runtime.SampleRate:F2}s audio  " +
+        $"group={group} ({session.FramesPerStep} frames/step)  q8={(SharpMind.Model.Asr.ConformerAsrRuntime.QuantizedWeightsSupported ? "on" : "off")}  " +
+        $"repack={SharpMind.Core.Quantization.WideRepackBudget.AllocatedBytes / 1048576.0:F0}MB");
+
+    int stepSamples = Math.Max(1, (int)(feedSeconds * runtime.SampleRate));
+    var watch = System.Diagnostics.Stopwatch.StartNew();
+    string last = "";
+    double firstAt = -1;
+    for (int offset = 0; offset < pcm.Length; offset += stepSamples)
+    {
+        int count = Math.Min(stepSamples, pcm.Length - offset);
+        string text = session.Accept(pcm.AsSpan(offset, count));
+        if (text != last)
+        {
+            if (firstAt < 0 && text.Length > 0) firstAt = watch.Elapsed.TotalSeconds;
+            Console.WriteLine($"  audio {(offset + count) / (double)runtime.SampleRate,6:F2}s  t={watch.Elapsed.TotalSeconds,6:F2}s  {text}");
+            last = text;
+        }
+    }
+
+    string final = session.Complete();
+    watch.Stop();
+    Console.WriteLine($"CONFORMER-STREAM ({watch.Elapsed.TotalSeconds:F1}s compute, first text {firstAt:F1}s, " +
+        $"{session.EncodedFrames} frames): {final}");
+    Console.WriteLine($"  profile: pre {session.ProfileSeconds[0]:F2}s  blocks {session.ProfileSeconds[1]:F2}s  " +
+        $"prompt {session.ProfileSeconds[2]:F2}s  decode {session.ProfileSeconds[3]:F2}s  " +
+        $"ff1 {session.ProfileSeconds[4]:F2}s  attn {session.ProfileSeconds[5]:F2}s  conv {session.ProfileSeconds[6]:F2}s  ff2 {session.ProfileSeconds[7]:F2}s");
+    Console.WriteLine($"  words ({session.Words.Count}): " +
+        string.Join(" ", session.Words.Select(w => $"{w.Text}@{w.StartSeconds:F2}")));
+    string[] vocab = runtime.Config.Vocab;
+    Console.WriteLine("  tokens: " + string.Join(" ",
+        session.Tokens.Select(id => id >= 0 && id < vocab.Length ? vocab[id].Replace('\u2581', '_') : $"<{id}>")));
+    return 0;
+}
+
+// `conformer-enc <model.gguf> <wav>` diffs the batch encoder against the
+// streaming encoder frame by frame, to localise chunk-boundary regressions.
+static int RunConformerEnc(string modelPath, string[] args)
+{
+    if (args.Length < 3)
+    {
+        Console.Error.WriteLine("usage: conformer-enc <model.gguf> <wav>");
+        return 2;
+    }
+
+    using var runtime = new SharpMind.Model.Asr.ConformerAsrRuntime(modelPath);
+    float[] pcm = SharpMind.Model.Audio.WavFile.ReadMono(Path.GetFullPath(args[2]), runtime.SampleRate);
+    int d = runtime.Config.DModel;
+
+    float[] mel = SharpMind.Model.Asr.AsrMel.Compute(pcm, runtime.Config.MelOptions, runtime.MelFilterbank);
+    int melFrames = mel.Length / runtime.Config.NumMels;
+    float[] batch = runtime.Encode(mel, melFrames, default);
+    int batchFrames = batch.Length / d;
+    Console.WriteLine($"batch frames={batchFrames} mel={melFrames}");
+
+    using var session = runtime.StartStreaming("en-US", 1);
+    session.CaptureEncoding = true;
+    var chunks = new List<float[]>();
+    int seen = 0;
+    int step = runtime.SampleRate / 10;
+    for (int offset = 0; offset < pcm.Length; offset += step)
+    {
+        session.Accept(pcm.AsSpan(offset, Math.Min(step, pcm.Length - offset)));
+        if (session.EncodedFrames > seen && session.LastEncoding is not null)
+        {
+            chunks.Add((float[])session.LastEncoding);
+            seen = session.EncodedFrames;
+        }
+    }
+    session.Complete();
+    if (session.EncodedFrames > seen && session.LastEncoding is not null)
+        chunks.Add((float[])session.LastEncoding);
+
+    int total = chunks.Sum(c => c.Length / d);
+    Console.WriteLine($"stream frames={total} in {chunks.Count} chunks: {string.Join("+", chunks.Select(c => c.Length / d))}");
+
+    var stream = new float[total * d];
+    int position = 0;
+    foreach (float[] chunk in chunks)
+    {
+        chunk.CopyTo(stream, position);
+        position += chunk.Length;
+    }
+
+    float[] prompted = runtime.ApplyPrompt(stream, total, runtime.Config.ResolvePrompt("en-US"));
+    int[] tokens = runtime.DecodeForDiagnostics(prompted, total, 256);
+    Console.WriteLine("batch decoder on streaming frames: " +
+        SharpMind.Model.Asr.ConformerAsrRuntime.Detokenize(tokens, runtime.Config.Vocab));
+
+    int common = Math.Min(batchFrames, total);
+    double overall = 0;
+    int firstBad = -1;
+    for (int t = 0; t < common; t++)
+    {
+        double sum = 0, max = 0;
+        for (int i = 0; i < d; i++)
+        {
+            double diff = Math.Abs(batch[t * d + i] - stream[t * d + i]);
+            sum += diff;
+            if (diff > max) max = diff;
+        }
+        overall += sum;
+        double mean = sum / d;
+        if (firstBad < 0 && mean > 0.02) firstBad = t;
+        if (t < 36 || t % 20 == 0)
+            Console.WriteLine($"frame {t,4}: mean {mean:F5} max {max:F4}");
+    }
+    Console.WriteLine($"overall mean {overall / (common * (double)d):F5}; first mean>0.02 at frame {firstBad}");
+    return 0;
+}
+
+// `conformer-mmbench <model.gguf>` times the float, raw-Q8 and wide-Q8 weight
+// paths at the encoder's matmul shapes for M = 1..64.
+static unsafe int RunConformerMatMulBench(string modelPath)
+{
+    _ = modelPath;   // the shapes are fixed; the path only anchors the project reference
+    const int In = 1024, Out = 4096;
+    var random = new Random(42);
+    var values = new float[(long)Out * In];
+    for (int i = 0; i < values.Length; i++) values[i] = (float)(random.NextDouble() * 2 - 1) * 0.05f;
+
+    byte[] blocks = SharpMind.Core.Quantization.TensorQuantizer.Quantize(
+        values, [In, Out], SharpMind.Core.Quantization.QuantDType.Q8_0);
+    var rawWeight = SharpMind.Model.Asr.AsrWeight.FromQ8Blocks(blocks, In, Out);
+    var floatWeight = SharpMind.Model.Asr.AsrWeight.FromValues(values, In, Out);
+    using var wide = SharpMind.Core.Quantization.Q8_0WideWeights.TryCreate(blocks, In, Out, keepSource: false);
+    Console.WriteLine($"shape {Out}x{In} q8=fp16x32  wide={(wide is null ? "unavailable" : "ready")}");
+
+    foreach (int m in new[] { 1, 2, 4, 8, 16, 32, 64 })
+    {
+        var x = new float[m * In];
+        for (int i = 0; i < x.Length; i++) x[i] = (float)(random.NextDouble() * 2 - 1);
+        var y = new float[m * Out];
+        int iters = Math.Max(3, 2_000_000 / (m * In * Out / 1000));
+
+        double Time(Action action)
+        {
+            action();   // warm
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            for (int i = 0; i < iters; i++) action();
+            sw.Stop();
+            return sw.Elapsed.TotalSeconds / iters;
+        }
+
+        double raw = Time(() => rawWeight.Multiply(x, 0, m, null, y));
+        double f32 = Time(() => floatWeight.Multiply(x, 0, m, null, y));
+        double? wideT = null;
+        if (wide is not null)
+        {
+            fixed (float* px = x)
+            fixed (float* py = y)
+            {
+                long xAddr = (long)px, yAddr = (long)py;
+                wideT = Time(() => wide.MatMul((float*)xAddr, (float*)yAddr, m));
+            }
+        }
+
+        double gflops(double seconds) => 2.0 * m * In * Out / seconds / 1e9;
+        Console.WriteLine($"m={m,3}  raw-q8 {raw * 1000,8:F2}ms {gflops(raw),6:F2} GF/s  " +
+            $"float {f32 * 1000,8:F2}ms {gflops(f32),6:F2} GF/s  " +
+            (wideT is null ? "" : $"wide {wideT * 1000,8:F2}ms {gflops(wideT.Value),6:F2} GF/s"));
+    }
     return 0;
 }
 
@@ -509,14 +770,15 @@ static async Task<int> RunActivationMapAsync(string path, string[] args)
 }
 
 // `quantize <source> <dest> <target> [budgetMB]` re-encodes a GGUF. Targets:
-// q2k/q3k/q4k/q5k/q6k/q8k, q8_0/q4_0, f16, or blend (emb/head Q8_K, rest Q4_K).
-// A budget (MB) switches to variable quantization: the coarsest K-quant that fits.
+// q2k/q3k/q4k/q5k/q6k/q8k, iq4nl/iq4xs/iq3s/iq3xxs, q8_0/q4_0, f16, or
+// blend (emb/head Q8_K, rest Q4_K). A budget (MB) switches to variable
+// quantization: the coarsest K-quant that fits.
 static async Task<int> RunQuantizeAsync(string sourcePath, string[] args)
 {
     await Task.CompletedTask;
     if (args.Length < 4)
     {
-        Console.Error.WriteLine("usage: quantize <source.gguf> <dest.gguf> <q2k|q3k|q4k|q5k|q6k|q8k|q8_0|q4_0|f16|blend> [budgetMB]");
+        Console.Error.WriteLine("usage: quantize <source.gguf> <dest.gguf> <q2k|q3k|q4k|q5k|q6k|q8k|iq4nl|iq4xs|iq3s|iq3xxs|q8_0|q4_0|f16|blend> [budgetMB]");
         return 2;
     }
     string destination = Path.GetFullPath(args[2]);
@@ -529,6 +791,10 @@ static async Task<int> RunQuantizeAsync(string sourcePath, string[] args)
         "q5k" => QuantDType.Q5_K,
         "q6k" => QuantDType.Q6_K,
         "q8k" => QuantDType.Q8_K,
+        "iq4nl" => QuantDType.IQ4_NL,
+        "iq4xs" => QuantDType.IQ4_XS,
+        "iq3s" => QuantDType.IQ3_S,
+        "iq3xxs" => QuantDType.IQ3_XXS,
         "q8_0" => QuantDType.Q8_0,
         "q4_0" => QuantDType.Q4_0,
         "f16" => QuantDType.F16,

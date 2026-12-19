@@ -83,7 +83,7 @@ public static class SmmQuantizer
     {
         if (target == QuantDType.F32 || !TensorQuantizer.IsSupportedTarget(target))
             throw new NotSupportedException(
-                $"Quantization level {target} is not supported. Use F16 or a K-quant (Q2_K..Q8_K).");
+                $"Quantization level {target} is not supported. Use F16, a K-quant (Q2_K..Q8_K) or a supported IQ format.");
 
         Quantize(sourcePath, destPath, _ => target, progress, ct);
     }

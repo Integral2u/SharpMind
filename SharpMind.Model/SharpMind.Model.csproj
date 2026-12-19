@@ -23,4 +23,8 @@
     <ProjectReference Include="..\SharpMind.Tokenization\SharpMind.Tokenization.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="SharpMind.Tests" />
+  </ItemGroup>
+
 </Project>

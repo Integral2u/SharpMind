@@ -42,6 +42,10 @@ public static class SmmToGufConverter
         var meta = SmmLoader.LoadMeta(smmPath);
         var config = SmmLoader.LoadConfig(meta)
             ?? throw new InvalidDataException("SMM is missing its model config (smm.config_json).");
+        if (config.HasPartialLoop || config.HasMhc)
+            throw new NotSupportedException(
+                "SMM -> GGUF export does not support partial-loop or mHC architectures " +
+                "(SenseNova-Loop); keep the source GGUF instead.");
         var tokenizer = SmmLoader.LoadTokenizerFromMeta(meta);
 
         var kv = BuildKvPairs(meta, config, tokenizer);
@@ -82,6 +86,10 @@ public static class SmmToGufConverter
         kv.Add(new GgufKvPair { Key = "general.architecture", Value = arch });
         kv.Add(new GgufKvPair { Key = $"{arch}.embedding_length", Value = (uint)config.HiddenDim });
         kv.Add(new GgufKvPair { Key = $"{arch}.block_count", Value = (uint)config.NumLayers });
+        if (config.NumLoops > 1)
+            kv.Add(new GgufKvPair { Key = $"{arch}.num_loops", Value = (uint)config.NumLoops });
+        if (config.SkipLoopFinalNorm)
+            kv.Add(new GgufKvPair { Key = $"{arch}.skip_loop_final_norm", Value = true });
         kv.Add(new GgufKvPair { Key = $"{arch}.feed_forward_length", Value = (uint)config.FfnDim });
         kv.Add(new GgufKvPair { Key = $"{arch}.context_length", Value = (uint)config.MaxSeqLen });
         kv.Add(new GgufKvPair { Key = $"{arch}.attention.head_count", Value = (uint)config.NumHeads });
@@ -164,6 +172,13 @@ public static class SmmToGufConverter
         if (merges is { Length: > 0 })
             kv.Add(new GgufKvPair { Key = "tokenizer.ggml.merges", Value = merges });
 
+        // SentencePiece-style vocabularies (tokenizer.ggml.model = "llama")
+        // rank merges by token scores rather than an explicit merge list.
+        // Losing the scores silently changes tokenization, so carry them back.
+        float[]? scores = ParseScores(tokenizerJson);
+        if (scores is { Length: > 0 })
+            kv.Add(new GgufKvPair { Key = "tokenizer.ggml.scores", Value = scores });
+
         // llama.cpp requires tokenizer.ggml.model ("gpt2" = byte-level BPE with merges,
         // "llama" = SentencePiece scored vocab) and picks its pre-tokenizer regex from
         // tokenizer.ggml.pre, which we carry through from the source GGUF when known.
@@ -232,6 +247,24 @@ public static class SmmToGufConverter
             for (int i = 0; i < arr.Count; i++)
                 list[i] = arr[i]!.GetValue<string>();
             return list;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static float[]? ParseScores(string? tokenizerJson)
+    {
+        if (string.IsNullOrEmpty(tokenizerJson)) return null;
+        try
+        {
+            var node = JsonNode.Parse(tokenizerJson)!;
+            if (node["scores"] is not JsonArray arr || arr.Count == 0) return null;
+            var scores = new float[arr.Count];
+            for (int i = 0; i < arr.Count; i++)
+                scores[i] = arr[i]!.GetValue<float>();
+            return scores;
         }
         catch
         {

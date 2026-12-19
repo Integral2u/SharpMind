@@ -90,11 +90,13 @@ public sealed class BatchedGenerator : IDisposable, IAsyncDisposable
         ArgumentOutOfRangeException.ThrowIfLessThan(_options.MaxChunkLength, 1);
 
         var config = model.Config;
-        for (int i = 0; i < config.NumLayers; i++)
+        int logicalLayers = config.NumLogicalLayers;
+        for (int i = 0; i < logicalLayers; i++)
         {
-            if (config.IsShortConvLayer(i) || config.IsRecurrentLayer(i))
+            int phys = config.PhysicalLayerIndex(i);
+            if (config.IsShortConvLayer(phys) || config.IsRecurrentLayer(phys))
                 throw new NotSupportedException(
-                    "BatchedGenerator requires attention-only models: layer " + i +
+                    "BatchedGenerator requires attention-only models: layer " + phys +
                     " is recurrent and its state cannot be addressed per row.");
         }
 
@@ -106,13 +108,14 @@ public sealed class BatchedGenerator : IDisposable, IAsyncDisposable
         _maxChunkLength = Math.Max(1, Math.Min(_options.MaxChunkLength, Math.Min(_seqLen, 128)));
 
         var builder = cacheBuilder ?? new KVCacherBuilder();
-        _caches = new IKVCache[config.NumLayers];
-        _views = new KVCacheRowView[config.NumLayers];
-        for (int i = 0; i < config.NumLayers; i++)
+        _caches = new IKVCache[logicalLayers];
+        _views = new KVCacheRowView[logicalLayers];
+        for (int i = 0; i < logicalLayers; i++)
         {
+            int phys = config.PhysicalLayerIndex(i);
             var cache = config.IsMla
                 ? builder.CreateMlaKvCache(_options.MaxBatch, _seqLen, config.KvLoraRank + config.MlaRopeHeadDim)
-                : builder.CreateKVCache(_options.MaxBatch, config.NumKvHeads, _seqLen, config.HeadDimForLayer(i));
+                : builder.CreateKVCache(_options.MaxBatch, config.NumKvHeads, _seqLen, config.HeadDimForLayer(phys));
             if (!cache.SupportsRaggedRows)
                 throw new NotSupportedException(
                     $"BatchedGenerator needs a cache that tracks per-row lengths; " +
@@ -135,8 +138,11 @@ public sealed class BatchedGenerator : IDisposable, IAsyncDisposable
             _mtpMaxTokens = GenerationConfig.MaxMtpDraftTokens;
         }
 
+        // Looped blocks rewind their scratch after each logical layer, so their
+        // workspace only needs one layer's budget (see DecoderArch.Forward).
+        int workspaceLayers = config.IsLooped ? 1 : config.NumLogicalLayers;
         _workspace = MemoryHelpers.CreateWorkspace(Workspace.CalculateRequiredSize(
-            config.HiddenDim, config.FfnDim, config.VocabSize, config.NumLayers, config.MaxSeqLen));
+            config.HiddenDim, config.FfnDim, config.VocabSize, workspaceLayers, config.MaxSeqLen));
 
         _rowSlots = new int[_options.MaxBatch];
         _rowSeqs = new BatchedSequence[_options.MaxBatch];

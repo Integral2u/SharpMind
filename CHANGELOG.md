@@ -6,6 +6,312 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.1.4.0] - 2026-12-19
+
+### Added
+
+- **Looped transformers (Ouro and Nanbeige)** - `ModelConfig.NumLoops` /
+  `SkipLoopFinalNorm` unroll the physical decoder stack across `{arch}.num_loops`
+  repetitions while sharing every physical block's weights and giving each
+  loop/layer pair its own KV-cache slot. Ouro's post-attention and post-FFN
+  sandwich norms map onto the existing post-norm blocks; both architectures
+  apply the shared final norm between loops, and Nanbeige's
+  `skip_loop_final_norm` suppresses the intermediate norm. All runtime cache
+  allocations (standard, batched, Medusa, server sessions and warm-up) size by
+  `NumLogicalLayers`. The decoder rewinds workspace scratch after each logical
+  layer and the generators/server warm-up size the workspace for one layer, so
+  looped models no longer multiply workspace memory by the loop count (Ouro's
+  workspace is ~100 MB instead of 2.5 GB and no longer trips the
+  `BigWorkspace` > `int.MaxValue` guard). Verified against llama.cpp (patched
+  Ouro build and upstream Nanbeige support) on `Ouro-1.4B-Q4_K_M`
+  (`ouro.num_loops=4`, argmax identical, mean logit delta `0.11`) and
+  `Nanbeige4.2-3B-Q4_K_M` (`num_loops=2`, argmax identical, mean delta `0.17`,
+  expected Q4_K activation-quantization difference); both now generate text
+  through `StandardGenerator` in the production CPU path. Streaming weight
+  loading, GPU inference and training reject looped models with a clear
+  message.
+
+- **SenseNova-Loop (`sensenova_loop`)** - Added CPU inference support for
+  SenseNova-Loop's partial loop schedule, two-stream mHC residual routing, and
+  fused Qwen3.5 Gated DeltaNet tensors. `ModelConfig` gains `LoopStart` /
+  `LoopEnd` plus mHC settings; logical slots execute physical layers
+  `0..LoopStart-1`, the interval `[LoopStart, LoopEnd)` `NumLoops` times, then
+  the post-loop layers, while `MapStoredLayerIndexToPhysical` maps the GGUF's
+  execution-slot post-loop names (`blk.52..55` on the 9B model) to physical
+  blocks 28-31. On `SenseNova-Loop-9B-Q4_K_M.gguf` this yields 32 stored layers
+  and 56 executions (42 DeltaNet + 14 full-attention cache slots), with the
+  release file's `attn_qkv_gate` and `ssm_beta_alpha` split into the existing
+  QKV/gate and beta/alpha weights. `MhcRouter` / `MhcTransformerBlock` implement
+  the FP32 residual-stream routers, sigmoid pre/post branch gates, log-space
+  Sinkhorn stream mixing and enter/leave stream expansion/reduction; the
+  optional MTP block is ignored for looped trunk inference (`NextnPredictLayers`
+  stays 0) because looped MTP remains unsupported. GGUF GPU/streaming/training
+  restrictions and Studio handoff docs were updated; SMM -> GGUF export now
+  refuses partial-loop/mHC configs instead of writing an invalid file.
+  Validated by metadata/schedule/loader/mHC unit tests and a real
+  `StandardGenerator` smoke on `SenseNova-Loop-9B-Q4_K_M.gguf`
+  (`resident` Full load): the model loaded 32 physical layers, ran all
+  56 executions, and generated coherent text for the raw continuation prompt.
+
+- **Looped GGUF-to-SMM conversion verified** - Direct `GgufToSmmConverter`
+  conversion was validated on real `Ouro-1.4B-Q4_K_M.gguf`,
+  `Nanbeige4.2-3B-Q4_K_M.gguf` and `SenseNova-Loop-9B-Q4_K_M.gguf`. The
+  resulting `.smm` files preserve architecture/loop/mHC configuration, tokenizer
+  JSON, tensor index and prompt logits bit-for-bit against the source GGUFs
+  (max abs logit diff `0`) and generate identical greedy tokens. Whole-stack
+  Ouro/Nanbeige also round-trip `GGUF -> SMM -> GGUF` with exact logit parity;
+  SenseNova-Loop's partial-loop/mHC `SMM -> GGUF` export remains explicitly
+  refused, so keep its source GGUF for export. Covered by
+  `LoopedSmmConversionTests` (direct GGUF->SMM, whole-stack round-trip and
+  SenseNova metadata/guard) plus real-model smoke.
+
+- **GPU device kernels for 1-bit/ternary formats** - Added on-device
+  `DequantMatmul1Bit`/`DequantGather1Bit` kernels covering `Q1_0`, `Q2_0`,
+  `PTQ1_0`, `IQ1_S`, `IQ1_M`, `TQ1_0` and `TQ2_0`. The kernels reproduce the
+  CPU scalar block layouts (per-output-row block addressing with padded tail
+  support; the signed IQ1_S codebook is uploaded once as a device table and
+  shared by IQ1_S/IQ1_M) and include `GpuInferenceEngine.SupportedDtypes` so
+  non-looped low-bit models stay on the GPU instead of falling back per tensor
+  to the host path. Added GPU parity tests for matmul against
+  `VecDot*_Scalar`, gather against the CPU `Read*_Scalar` decoders, and
+  fallback reporting; remaining host-routed examples are `IQ4_NL`/`Q8_1`.
+  Looped models remain CPU-only as before.
+
+- **Practical IQ quantization encoders** - `TensorQuantizer` can now encode
+  `IQ4_NL`, `IQ4_XS`, `IQ3_S` and `IQ3_XXS` in addition to F16/F32, Q4_0/Q8_0
+  and the K-quants (`Q2_K..Q8_K`), so `SmmQuantizer`, `GgufQuantizer`,
+  `SmmWriter` and QAT export can write practical low-bit sizes without dropping
+  to experimental 1-bit. IQ4 blocks use the 16-entry `iq4nl` lattice with a
+  least-squares scale and nearest-code refinement; IQ3 blocks use a
+  precomputed nearest-grid lookup over the canonical 4-value grids, sign
+  planes, and coordinate descent on the shared sub-block scale. Encoded bytes
+  are layout-compatible with the existing scalar/AVX2/FMA/GPU decode paths.
+  Uniform-weight round-trip RMS error: 6.6% IQ4_NL, 7.0% IQ4_XS, 12.1% IQ3_S,
+  18.1% IQ3_XXS (Q4_K/Q3_K/Q2_K encoders measured 12%/25%/35% under the same
+  style of test). `GgufSmokeProbe quantize` accepts
+  `iq4nl`/`iq4xs`/`iq3s`/`iq3xxs`, and the CUI model quantizer exposes the
+  same targets. Validated by quantizing `Tiny-LLM.Q8_0.gguf` to all four
+  formats: every emitted tensor decodes bit-exact (`maxAbs=0`) against
+  `ggml`'s `to_float` and scalar/AVX2/FMA vec-dot, and all four files load and
+  generate in SharpMind. 1-bit/ternary and IQ2 formats remain decode-only.
+
+- **Sub-1-bit and ternary quantization kernels** - Q1_0 now follows the
+  canonical 128-element sign block (`d[2]+qs[16]=18B`), and Q2_0 (`d[2]+qs[16]=18B`,
+  64 elements) and PTQ1_0 (`qs[24]+qh[2]+d[2]=28B`, 128 elements, group-128
+  ternary) are supported by the GGUF type map, loader, row-size accounting,
+  scalar decoders and AVX2/FMA vec-dot/matmul kernels. Fixed the IQ1_M, TQ1_0
+  and TQ2_0 block decoders to the canonical ggml layouts (IQ1_M's 8-byte scale
+  word and per-subblock scales/deltas, TQ1_0's wrapped base-3 digits, TQ2_0's
+  trailing scale); all 1-bit/ternary decoders now match `ggml_get_type_traits`
+  bit-for-bit and their AVX2/FMA kernels match decoded float dot products.
+  Verified on real Unsloth UD-IQ1_S/IQ1_M and Qwen3.5-Q1_0 GGUFs: every tensor
+  of the UD-IQ1_S file decodes bit-for-bit against `ggml`, Qwen3.5-Q1_0 greedy
+  tokens match llama.cpp, and the low-bit files load and generate through
+  `StandardGenerator`. Chat-templated smoke tests show Qwen3 UD-IQ3_XXS answers
+  coherently (`The capital of France is **Paris**.`), while UD-IQ1_S/IQ1_M and
+  Qwen3.5-Q1_0 produce garbled text at 1-bit (Q1_0 and IQ1 are read-only
+  experimental quality); isolated
+  `M=1` matmul improves ~7.8x (Q1_0), ~3.7x (Q2_0), ~1.5x
+  (IQ1_S/IQ1_M/TQ2_0/PTQ1_0) and ~1.3x (TQ1_0) over scalar.
+
+- **GPU accuracy harness and model-scale kernel tests** - `tools/GpuAccuracy`
+  compares CPU and GPU logits on real GGUFs in separate processes, with
+  `device`, `dtypes`, `cpu` and `gpu` modes, binary logits and JSON reports;
+  `GpuDevice` gains `SHARPMIND_GPU_NO_CUBLAS` (force the tiled GEMM) and
+  `SHARPMIND_GPU_BACKEND` (force OpenCL) diagnostics. On a CUDA A16,
+  Qwen2.5-0.5B Q8_0/Q5_0/Q6_K/Q4_K_M and Llama-3.2-1B Q8_0 matched the exact CPU
+  kernels (top-1 identical, max logit difference around `1e-4`) with cuBLAS and
+  the tiled GEMM; model-scale Q8_0/Q5_0/K-quant tests cover K=896 and N up to
+  151936. The CPU wide repacks remain the faster approximate path.
+
+- **Host-supplied tool secrets** - `[ToolSecret("vault.key")]` on a tool's
+  `string`/`string?` parameter hides it from the model schema and resolves it at
+  call time through `IAgentBuilder.ToolSecretResolver`. No resolver means the
+  declared default or `null`; the value never appears in the tool definition,
+  prompt, arguments or logs. A model-supplied value for the parameter is
+  ignored, a non-nullable secret without a default gets a registration warning,
+  and a non-string or keyless annotation rejects the tool.
+
+- **Unified speech facade** - `SharpMind.Model.Speech` adds `SpeechModel`
+  with `Inspect`/`Open`, capability discovery (kind, sample rate, languages,
+  streaming, word timestamps, language detection, bias context, voices),
+  `AsrOptions` and `TranscriptionResult` (text, words, segments, resolved
+  language, no-speech). It routes conformer ASR, LFM3-Audio ASR,
+  Qwen3-ASR, ZONOS3 and LFM3-Audio TTS through one type while every existing
+  `string` API keeps its signature. `IAsrRuntime` gains
+  `TranscriptionResult` overloads (taking `AsrOptions`, since C# cannot overload
+  on return type), with default implementations and overrides in the conformer,
+  LFM3-Audio and Qwen3-ASR runtimes.
+
+- **Silero VAD v6.2** - `SileroVad` runs the checkpoint straight from its 1.2 MB
+  GGUF: the STFT basis, four stride-2 conv blocks, the 128-wide LSTM cell and
+  the sigmoid head produce one speech probability per 32 ms frame.
+  `VadOptions`/`VadSegment` and `DetectSpeech` expose padded, de-noised runs.
+  The structured transcription path trims leading/trailing silence, decodes only
+  windows that overlap speech, and returns an empty speechless result for a
+  silent clip. Streaming sessions gate their decoder on silence and reset the
+  RNNT predictor after two seconds without speech so a pause cannot seed
+  hallucinated words. On by default (`AsrOptions.Vad`, `AsrStreamingSession.VadEnabled`);
+  set it false to reproduce the previous batch output exactly.
+
+- **Parakeet CTC-only checkpoints** - the conformer runtime now loads pure CTC
+  heads (`stt.parakeet.head_kind=ctc`, `head.ctc.weight`/`head.ctc.bias`) with
+  no predictor or joint network, picking the CTC path automatically. Verified
+  on `parakeet-ctc-0.6b` and `parakeet-ctc-1.1b`, alongside the existing
+  `parakeet-rnnt-0.6b`/`-1.1b` transducers.
+
+- **Qwen3-ASR 0.6B** - `Qwen3AsrRuntime` pairs the `qwen3vl` text decoder with
+  the Qwen3-ASR `mmproj` encoder: Whisper-style 128-bin log-mel, three conv
+  subsamplers, sinusoidal positions, 18 bidirectional attention blocks and the
+  two-layer projector. The encoder rows replace the `<|audio_pad|>` embeddings,
+  then the decoder generates the transcript. Supports the 30 advertised
+  languages plus auto detection, and puts `AsrOptions.Context` in the system
+  message. No word timestamps or streaming (the checkpoint has neither).
+  Verified against llama.cpp on the 2.8 s clip ("Hello, hello from the new
+  texts."), JFK and a German clip.
+
+- **Local model smoke harness** - `tools/ModelSmoke` reads a manifest of ASR,
+  streaming, audio-LLM, TTS round-trip, VAD and text cases, prints per-case
+  wall time/real-time factor/working set, and writes bench JSON. The same ASR
+  paths are covered by opt-in xUnit tests (`SHARPMIND_SMOKE=1`) and
+  `scripts/model-smoke.ps1`, so real-model regressions are caught without
+  making CI depend on model downloads.
+
+- **Nemotron ASR (cache-aware FastConformer-RNNT)** - `ConformerAsrRuntime`
+  implements `IAsrRuntime` for NVIDIA's `asr` GGUF checkpoints in managed code:
+  the checkpoint's own 128-bin mel filterbank with NeMo's `log(x + 2^-24)`
+  scaling and pre-emphasis, the causal 8x conv pre-encode, 24 conformer blocks
+  with relative-position chunked-limited attention using the `[left, right]`
+  context stored in the file (`[56, 3]`), the 2-layer LSTM RNNT predictor, the
+  640-wide joint network and the 128-way language prompt MLP. Greedy RNNT
+  decoding returns the transcript directly, with no external runtime or
+  projector. `ConformerAsrConfig`, `AsrMel` and `AsrMelOptions` expose
+  the metadata and frontend to hosts and tests, and
+  `GgufSmokeProbe conformer-asr <model> <wav>[,<seconds>]` transcribes one or
+  more clips against a single load. Encoder weights stay in their Q8_0 blocks
+  and stream through the same block matmul kernels the text engine uses
+  (~760 MB resident instead of a 2.4 GB float copy); LayerNorm and the float
+  fallback are SIMD-vectorised and fanned out across cores. Audio longer than
+  the checkpoint's positional table is transcribed in overlapping 240 s windows
+  and merged, so long recordings no longer hit a hard length limit. Verified end
+  to end with "Hello World." and "Hello from the new text to speech runtime." on
+  the 0.6B Q8_0 checkpoint (5 s of audio in ~4.6 s).
+
+- **Nemotron cache-aware streaming** - `ConformerAsrRuntime.StartStreaming`
+  returns a `AsrStreamingSession` that encodes 320 ms chunks against
+  per-layer 56-frame K/V and 8-frame conv caches, carries the RNNT predictor
+  state, and returns the growing transcript after every feed. The frontend
+  re-windows a trimmed PCM buffer with the checkpoint's 9-frame pre-encode
+  history (dropping the 2 regenerated frames), trims the first chunk's edge
+  frame so the chunk grid matches the offline path, and replays the tail with
+  the model's trained right-context silence at `Complete`. Verified against the
+  batch path: the 2.7 s and 5 s clips transcribe identically (the 2.2 s clip
+  loses only the final period), with incremental text from about one second of
+  audio. `groupChunks` (1-4) trades latency for throughput, and
+  `GgufSmokeProbe conformer-stream` prints each update with its wall-clock time.
+
+- **Parakeet TDT (token-and-duration transducer)** - `ConformerAsrRuntime` now
+  reads offline NeMo `asr` checkpoints as well as Nemotron: TDT heads
+  (`asr.tdt.durations`, with the joint logits split into token and duration bins
+  and frames advanced by the predicted duration), full (regular) attention,
+  symmetric conv-module padding with the batch-norm running stats fused at load,
+  the non-causal pre-encode geometry (16-bin flatten), and per-feature mel
+  normalisation. Type names are family-neutral now - `ConformerAsrRuntime`,
+  `ConformerAsrConfig`, `AsrMel`, `AsrWeight`, `AsrStreamingSession`, `AsrWord` -
+  and `StartStreaming` refuses offline checkpoints. Verified with
+  `parakeet-tdt-0.6b-v3` Q8_0 ("Hello world." and "Hello from the new
+  text-to-speech runtime." on the shared samples) with the Nemotron transcripts
+  unchanged. The predictor now starts from NeMo's zero embedding rather than the
+  blank token.
+
+- **Parakeet TDT-CTC and the `parakeet` GGUF convention** - the runtime also
+  reads transcribe.cpp / CrispASR checkpoints (`stt.parakeet.*` and
+  `parakeet.*` keys): 512- or 1024-wide encoders, 80-bin frontends with a
+  generated Slaney filterbank, generated sinusoidal positions, per-layer
+  attention/FFN/conv biases, one- and two-layer predictors, a single fused LSTM
+  bias, and the `[1, in, out]` CTC tensor layout. `AsrDecodeMode.Ctc` greedily
+  decodes the auxiliary CTC head on hybrid checkpoints (the default stays TDT),
+  and `AsrTensorNames` resolves the three naming conventions
+  (`self_attn.linear_q` / `attn.linear_q` / `attn.q`, ...). Verified with
+  `parakeet-tdt_ctc-110m` (both handy-computer and CrispASR Q8_0) and
+  `parakeet-tdt_ctc-1.1b`: "Hello world." and "Hello from the new text to
+  speech runtime." on the shared clips, with TDT and CTC heads agreeing.
+  Sessions expose append-only `Words` spans plus `CommittedSeconds` for caption
+  UIs, and the batch path gained `TranscribeWithWords` for the same spans over a
+  whole file. Timestamps come from the encoder frame that emitted each token, so
+  a checkpoint that defers its last tokens (the short "Hello World." sample emits
+  at the final frame) reports them late.
+
+- **Common ASR runtime surface** - `IAsrRuntime` gives hosts one transcript
+  contract for native speech-to-text, and `Lfm3AudioRuntime` implements it at
+  16 kHz. It mirrors the existing `ITtsRuntime` surface so a host can hold
+  either speech direction behind one field.
+
+- **ZONOS3 voice metadata** - `Zonos3VoiceInfo` parses the projector's
+  predefined voice keys into name, language, variant, gender and index, and
+  `Zonos3TtsRuntime.ListVoiceInfo` / `VoiceInfo` expose them without loading
+  weights. `HasVoice` and `TrySetVoice` let a host validate a selection before
+  synthesis.
+
+- **GPU BF16 dequant matmul** - `GpuInferenceEngine` now runs BF16 block
+  linears, the embedding gather and the weight-tied LM head on the device
+  instead of falling back per-tensor to the CPU. The kernel widens BF16
+  arithmetically (ILGPU has no bit-reinterpret intrinsic) and matches
+  `VecDotBF16_Scalar` on identical raw bytes. Rows that are not a multiple of
+  32 still use the host path.
+
+- **GPU Q8_K dequant matmul** - Q8_K block linears, the embedding gather and
+  the weight-tied LM head now run on the device. The 292-byte super-block's
+  F32 scale is widened arithmetically, so the kernel matches
+  `VecDotQ8K_Scalar` on identical raw bytes. Rows that are not a multiple of
+  256 still use the host path.
+
+- **GPU MXFP4 dequant matmul** - MXFP4 block linears, the embedding gather and
+  the weight-tied LM head now run on the device. The 17-byte block's E8M0
+  exponent and E2M1 nibbles are decoded with the same lattice as
+  `VecDotMXFP4_Scalar`. Rows that are not a multiple of 32 still use the host
+  path.
+
+- **GPU IQ4_XS dequant matmul** - IQ4_XS block linears, the embedding gather
+  and the weight-tied LM head now run on the device. The 136-byte super-block's
+  fp16 super-scale, eight 6-bit sub-scales and the 16-entry `iq4nl` lattice are
+  decoded in the kernel, matching `VecDotIQ4_XS_Scalar`. Rows that are not a
+  multiple of 256 still use the host path.
+
+- **GPU F16 dequant matmul** - F16 block linears, the embedding gather and the
+  weight-tied LM head now run on the device using the existing IEEE-half
+  widening. Rows that are not a multiple of 32 still use the host path.
+
+- **GPU IQ2/IQ3 dequant matmul** - IQ2_XXS, IQ2_XS, IQ3_XXS, IQ2_S and IQ3_S
+  block linears, the embedding gather and the weight-tied LM head now run on
+  the device. Their grid and sign tables are uploaded once per accelerator and
+  passed to the K-quant kernel; the decode matches the matching `VecDot*` and
+  `Read*` CPU oracles. Rows that are not a multiple of 256 still use the host
+  path.
+
+### Fixed
+
+- **SMM-to-GGUF kept SentencePiece tokenizer scores** - `SmmToGufConverter`
+  now carries `tokenizer.ggml.scores` from the embedded tokenizer JSON.
+  Without it, SentencePiece-style (`tokenizer.ggml.model = "llama"`) models such
+  as Nanbeige lost score-ranked merges on `SMM -> GGUF`, changing tokenization
+  even though tokens and tensor bytes matched. Pinned by a score-preserving
+  tokenizer round-trip test.
+
+- **Looped-model workspace overflow** - `StandardGenerator`, `BatchedGenerator`,
+  `MedusaGenerator` and server warm-up no longer request a workspace sized for
+  every logical layer of a looped model. `DecoderArch` rewinds the bump
+  allocator to a per-layer checkpoint (`IWorkspace.Restore`, with a default
+  method for custom workspaces), so Ouro's 24 x 4 logical stack reuses one
+  layer's scratch instead of allocating 2.5 GB and throwing
+  `OutOfMemoryException: BigWorkspace ... exceeds int.MaxValue`.
+
+- **Qwen3-VL rotary convention** - `qwen3vl`/`qwen3vlmoe` now use the NeoX
+  `(d, d + ropeDim/2)` pairing instead of the adjacent default. The previous
+  convention left the model locally fluent but unable to use position, which
+  surfaced as repeated tokens; Qwen3-ASR transcribed correctly only after the
+  fix.
+
 ## [1.1.3.0] - 2026-12-05
 
 ### Added

@@ -22,6 +22,7 @@
   <ItemGroup>
     <InternalsVisibleTo Include="SharpMind.Model" />
     <InternalsVisibleTo Include="SharpMind.Tests" />
+    <InternalsVisibleTo Include="SharpMind.GPU" />
   </ItemGroup>
 
 

@@ -1,8 +1,10 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using SharpMind.Inference;
 using SharpMind.Server;
+using SharpMind.Server.Calibration;
 
 // ── Parse args (shared by both modes) ─────────────────────────────────
 var cliArgs = Environment.GetCommandLineArgs().Skip(1).ToArray();
@@ -11,6 +13,15 @@ var modelArgs = new List<string>();
 bool serviceMode = false;
 bool stopMode = false;
 bool noCli = false;
+bool calibrateMode = false;
+string? calibrateOutput = null;
+string? calibrateReportUrl = null;
+string? calibrateReportToken = null;
+string profileProvider = "unknown";
+string profileInstance = "unknown";
+string profileGpu = "none";
+double calibrateP95Budget = 4000;
+double calibrateMemoryHeadroom = 0.70;
 
 for (int i = 0; i < cliArgs.Length; i++)
 {
@@ -25,6 +36,37 @@ for (int i = 0; i < cliArgs.Length; i++)
         case "--nocli":
             noCli = true;
             break;
+        case "--calibrate":
+            calibrateMode = true;
+            break;
+        case "--calibrate-output" when i + 1 < cliArgs.Length:
+            calibrateOutput = cliArgs[++i];
+            break;
+        case "--calibrate-report-url" when i + 1 < cliArgs.Length:
+            calibrateReportUrl = cliArgs[++i];
+            break;
+        case "--calibrate-report-token" when i + 1 < cliArgs.Length:
+            calibrateReportToken = cliArgs[++i];
+            break;
+        case "--profile-provider" when i + 1 < cliArgs.Length:
+            profileProvider = cliArgs[++i];
+            break;
+        case "--profile-instance" when i + 1 < cliArgs.Length:
+            profileInstance = cliArgs[++i];
+            break;
+        case "--profile-gpu" when i + 1 < cliArgs.Length:
+            profileGpu = cliArgs[++i];
+            break;
+        case "--calibrate-p95-budget" when i + 1 < cliArgs.Length:
+            if (double.TryParse(cliArgs[++i], NumberStyles.Float, CultureInfo.InvariantCulture, out var p95)
+                && p95 > 0)
+                calibrateP95Budget = p95;
+            break;
+        case "--calibrate-memory-headroom" when i + 1 < cliArgs.Length:
+            if (double.TryParse(cliArgs[++i], NumberStyles.Float, CultureInfo.InvariantCulture, out var headroom)
+                && headroom > 0 && headroom <= 1)
+                calibrateMemoryHeadroom = headroom;
+            break;
         case "--no-files":
             options.DisableFileIO = true;
             break;
@@ -34,6 +76,9 @@ for (int i = 0; i < cliArgs.Length; i++)
         case "--models" when i + 1 < cliArgs.Length:
         case "--models-dir" when i + 1 < cliArgs.Length:
             options.ModelsDir = cliArgs[++i];
+            break;
+        case "--catalog" when i + 1 < cliArgs.Length:
+            options.CatalogPath = cliArgs[++i];
             break;
         case "--host" when i + 1 < cliArgs.Length:
             options.Host = cliArgs[++i];
@@ -70,6 +115,26 @@ for (int i = 0; i < cliArgs.Length; i++)
         case "--no-chat-batching":
             options.BatchChatCompletions = false;
             break;
+        case "--generator" when i + 1 < cliArgs.Length:
+            var generatorArg = cliArgs[++i];
+            if (!generatorArg.Equals("standard", StringComparison.OrdinalIgnoreCase))
+            {
+                Console.Error.WriteLine(
+                    $"[SharpMind] Generator '{generatorArg}' is not supported hosted. Use standard; "
+                    + "Medusa is local-only and speculative decoding needs a configured draft model.");
+                return;
+            }
+            break;
+        case "--kv-cache" when i + 1 < cliArgs.Length:
+            var kvCacheArg = cliArgs[++i];
+            if (!TryParseKvCache(kvCacheArg, out var kvCache))
+            {
+                Console.Error.WriteLine(
+                    $"[SharpMind] Unknown KV cache '{kvCacheArg}'. Use standard, paged, quantized-q8_0 or int8.");
+                return;
+            }
+            options.KvCache = kvCache;
+            break;
         case "--api-key" when i + 1 < cliArgs.Length:
             options.ApiKey = cliArgs[++i];
             break;
@@ -87,6 +152,42 @@ for (int i = 0; i < cliArgs.Length; i++)
             if (!serviceMode) PrintUsage();
             return;
     }
+}
+
+if (calibrateMode)
+{
+    if (modelArgs.Count == 0)
+    {
+        Console.Error.WriteLine("[calibrate] --calibrate requires --model <id>");
+        Environment.ExitCode = 1;
+        return;
+    }
+
+    string requestedModel = modelArgs[0];
+    string modelPath = Path.IsPathRooted(requestedModel)
+        ? requestedModel
+        : Path.Combine(options.ResolvedModelsDir, requestedModel);
+    var request = new CalibrationRequest(
+        ModelsDir: options.ResolvedModelsDir,
+        ModelId: Path.GetFileName(requestedModel),
+        ModelPath: modelPath,
+        Provider: profileProvider,
+        InstanceType: profileInstance,
+        Gpu: profileGpu,
+        OutputPath: calibrateOutput,
+        ReportUrl: calibrateReportUrl,
+        ReportToken: calibrateReportToken,
+        P95BudgetMs: calibrateP95Budget,
+        MemoryHeadroom: calibrateMemoryHeadroom);
+
+    using var calibrationCts = new CancellationTokenSource();
+    Console.CancelKeyPress += (_, e) =>
+    {
+        e.Cancel = true;
+        calibrationCts.Cancel();
+    };
+    Environment.ExitCode = await new CalibrationRunner().RunAsync(request, calibrationCts.Token);
+    return;
 }
 
 if (serviceMode)
@@ -748,6 +849,28 @@ static async Task<StringBuilder> StreamChatCompletion(HttpClient http, Dictionar
     return sb;
 }
 
+static bool TryParseKvCache(string value, out HostedKvCache cache)
+{
+    switch (value.Trim().ToLowerInvariant())
+    {
+        case "standard":
+            cache = HostedKvCache.Standard;
+            return true;
+        case "paged":
+            cache = HostedKvCache.Paged;
+            return true;
+        case "quantized" or "quantized-q8_0" or "quantized-q8":
+            cache = HostedKvCache.QuantizedQ8_0;
+            return true;
+        case "int8":
+            cache = HostedKvCache.Int8;
+            return true;
+        default:
+            cache = HostedKvCache.Standard;
+            return false;
+    }
+}
+
 static void PrintUsage()
 {
     Console.WriteLine("""
@@ -757,9 +880,32 @@ static void PrintUsage()
       --models-dir, --models <path>
                             Directory containing .gguf model files
                             Default: ~/SharpMind/Models
+      --catalog <path>      JSON model catalog: per-tier models, limits,
+                            low/medium/max presets and TTS voices.
+                            Served at /v1/catalog.
       --host <host>         Hostname or IP to bind to (default: localhost)
       --port <port>         HTTP port to listen on (default: 11435)
       --model <names>       Model(s) to load (comma-separated for multiple)
+      --calibrate           Measure this host and model, write a reusable
+                            profile, and exit. Spawns a child server for each
+                            cache and concurrency candidate; never measures a
+                            different machine.
+      --profile-provider <name>
+      --profile-instance <name>
+      --profile-gpu <name>  Labels stored in the profile key (default unknown).
+      --calibrate-output <path>
+                            Write the profile JSON here.
+      --calibrate-report-url <url>
+                            POST the profile JSON to the director.
+      --calibrate-report-token <token>
+                            Bearer token for the report.
+      --calibrate-p95-budget <ms>
+                            Latency ceiling for concurrency selection (default
+                            4000; the knee also caps p95 at 2x the single-request
+                            latency).
+      --calibrate-memory-headroom <0..1>
+                            Maximum fraction of host memory the profile may use
+                            (default 0.70).
       --stop                Shut down a running service and exit
       --nocli               Process args and exit without interactive REPL
                             (default: shut down service we started on exit)
@@ -781,6 +927,13 @@ static void PrintUsage()
                             instead of sharing the model's batch. Slower under
                             concurrency, but keeps incremental per-turn KV reuse
                             and the cross-request prefix cache.
+      --kv-cache <kind>     KV cache for non-batched chat sessions:
+                            standard (default), paged, quantized-q8_0, int8.
+                            Quantized and Int8 change outputs and need a
+                            quality check. Ignored while chat batching is on.
+      --generator <kind>    Only "standard" is supported on the hosted server.
+                            Medusa stays local-only; speculative decoding needs
+                            a configured draft model.
       --api-key <key>       Require this key (Authorization: Bearer or
                             X-Api-Key) for shutdown/model-delete endpoints.
                             Sentinel: also sent by --stop and unload.

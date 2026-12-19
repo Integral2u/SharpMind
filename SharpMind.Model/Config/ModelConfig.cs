@@ -30,8 +30,139 @@ public sealed record ModelConfig
     /// <summary>Token embedding and hidden state dimension.</summary>
     public int HiddenDim { get; init; }
 
-    /// <summary>Number of transformer blocks.</summary>
+    /// <summary>Number of physical transformer blocks.</summary>
     public int NumLayers { get; init; }
+
+    /// <summary>
+    /// Number of times the looped layer interval is repeated (Ouro / Nanbeige /
+    /// SenseNova-Loop). The weights of every physical layer are shared across
+    /// loops; each loop/layer pair still owns its own KV-cache slot. 1 for
+    /// ordinary models.
+    /// </summary>
+    public int NumLoops { get; init; } = 1;
+
+    /// <summary>
+    /// First physical layer of the repeated interval (inclusive). Defaults to 0,
+    /// so Ouro/Nanbeige repeat their whole stack. SenseNova-Loop stores 4 here:
+    /// layers 0-3 run once, layers 4-27 repeat, and layers 28-31 run once after
+    /// the looped block.
+    /// </summary>
+    public int LoopStart { get; init; }
+
+    /// <summary>
+    /// One past the last physical layer of the repeated interval. -1 means
+    /// <see cref="NumLayers"/> (whole-stack loop, the Ouro/Nanbeige form).
+    /// </summary>
+    public int LoopEnd { get; init; } = -1;
+
+    /// <summary>The resolved loop interval end (never -1).</summary>
+    public int ResolvedLoopEnd => LoopEnd < 0 ? NumLayers : LoopEnd;
+
+    /// <summary>
+    /// Nanbeige's <c>{arch}.skip_loop_final_norm</c>: when true the shared
+    /// output norm is only applied after the final loop. Ouro and default
+    /// Nanbeige apply it at the end of every loop. SenseNova-Loop always applies
+    /// the final norm only after all loop visits, so GgufLoader sets this true.
+    /// </summary>
+    public bool SkipLoopFinalNorm { get; init; }
+
+    /// <summary>True when the model repeats a physical decoder layer interval.</summary>
+    public bool IsLooped => NumLoops > 1;
+
+    /// <summary>True when the loop covers only part of the physical stack.</summary>
+    public bool HasPartialLoop => IsLooped && (LoopStart > 0 || ResolvedLoopEnd < NumLayers);
+
+    /// <summary>True for the whole-stack Ouro/Nanbeige loop form.</summary>
+    public bool IsWholeStackLoop => IsLooped && LoopStart == 0 && ResolvedLoopEnd == NumLayers;
+
+    /// <summary>
+    /// Number of execution slots consumed through the loop interval, including
+    /// the pre-loop layers and every repeated visit: StopAtLayers = LoopStart +
+    /// (LoopEnd - LoopStart) * NumLoops. Post-loop layers start at this slot.
+    /// </summary>
+    public int LoopExecutionSlots =>
+        checked(LoopStart + (ResolvedLoopEnd - LoopStart) * NumLoops);
+
+    /// <summary>
+    /// Number of runtime (logical) layer slots executed per forward pass. For
+    /// whole-stack loops this is NumLayers * NumLoops; partial loops keep their
+    /// pre/post layers once. KV caches are allocated per logical layer.
+    /// </summary>
+    public int NumLogicalLayers
+    {
+        get
+        {
+            if (!IsLooped) return NumLayers;
+            return checked(LoopStart +
+                (ResolvedLoopEnd - LoopStart) * NumLoops +
+                (NumLayers - ResolvedLoopEnd));
+        }
+    }
+
+    /// <summary>Maps a logical execution slot to the physical block whose weights it runs.</summary>
+    public int PhysicalLayerIndex(int logicalLayer)
+    {
+        if ((uint)logicalLayer >= (uint)NumLogicalLayers)
+            throw new ArgumentOutOfRangeException(nameof(logicalLayer));
+        if (!HasPartialLoop) return logicalLayer % NumLayers;
+        if (logicalLayer < LoopStart) return logicalLayer;
+        int loopEnd = ResolvedLoopEnd;
+        int span = loopEnd - LoopStart;
+        int loopSlots = span * NumLoops;
+        if (logicalLayer < LoopStart + loopSlots)
+            return LoopStart + ((logicalLayer - LoopStart) % span);
+        return loopEnd + (logicalLayer - (LoopStart + loopSlots));
+    }
+
+    /// <summary>
+    /// Maps a GGUF/SMM <c>blk.N</c> index to the physical block it stores. For
+    /// partial loops the converter names post-loop tensors by their runtime
+    /// execution slot (SenseNova-Loop stores physical layers 28-31 as
+    /// <c>blk.52..55</c>), while the repeated pass has no stored weights.
+    /// Returns -1 for unmapped slots (e.g. an ignored MTP block).
+    /// </summary>
+    public int MapStoredLayerIndexToPhysical(int storedLayerIndex)
+    {
+        if (!HasPartialLoop) return storedLayerIndex;
+        if (storedLayerIndex < 0) return -1;
+        if (storedLayerIndex < ResolvedLoopEnd) return storedLayerIndex;
+        int postStart = LoopExecutionSlots;
+        if (storedLayerIndex < postStart) return -1;
+        int physical = ResolvedLoopEnd + (storedLayerIndex - postStart);
+        return physical >= 0 && physical < NumLayers ? physical : -1;
+    }
+
+    /// <summary>True when two-stream/multi-stream mHC routing is configured.</summary>
+    public bool HasMhc => MhcStreams > 0;
+
+    /// <summary>First physical block wrapped by mHC routing (mhc.start).</summary>
+    public int MhcStart { get; init; } = -1;
+
+    /// <summary>One past the last physical block wrapped by mHC routing (mhc.end).</summary>
+    public int MhcEnd { get; init; } = -1;
+
+    /// <summary>Number of parallel residual streams carried inside the mHC interval.</summary>
+    public int MhcStreams { get; init; }
+
+    /// <summary>Log-space Sinkhorn iterations used by the mHC stream-mixing map.</summary>
+    public int MhcIterations { get; init; } = 20;
+
+    /// <summary>When true the mHC mix is the identity (no learned Sinkhorn matrix).</summary>
+    public bool MhcFixedIdentity { get; init; }
+
+    /// <summary>Scale applied to the mHC branch read before the attention/FFN sublayer.</summary>
+    public float MhcPreScale { get; init; } = 1f;
+
+    /// <summary>True when the given physical block uses mHC residual streams.</summary>
+    public bool IsMhcLayer(int physicalLayer) =>
+        HasMhc && physicalLayer >= MhcStart && physicalLayer < MhcEnd;
+
+    /// <summary>Input width of one mHC router: streams * hidden.</summary>
+    public int MhcInputDim => MhcStreams * HiddenDim;
+
+    /// <summary>Router output width: pre/post stream weights plus optional stream-mix logits.</summary>
+    public int MhcOutputDim =>
+        2 * MhcStreams + (MhcFixedIdentity ? 0 : MhcStreams * MhcStreams);
 
     /// <summary>Number of query attention heads.</summary>
     public int NumHeads { get; init; }
@@ -157,8 +288,18 @@ public sealed record ModelConfig
     /// </summary>
     public int? FullAttentionInterval { get; init; }
 
-    /// <summary>True for the Qwen3.5 hybrid Gated DeltaNet + full-attention decoder.</summary>
-    public bool IsQwen35 => Architecture?.StartsWith("qwen35", StringComparison.OrdinalIgnoreCase) == true;
+    /// <summary>True for SenseNova's looped mHC decoder (<c>sensenova_loop</c>).</summary>
+    public bool IsSensenovaLoop =>
+        Architecture?.Equals("sensenova_loop", StringComparison.OrdinalIgnoreCase) == true;
+
+    /// <summary>
+    /// True for the Qwen3.5 hybrid Gated DeltaNet + full-attention decoder and
+    /// its SenseNova-Loop derivative (which shares tensor names, gated
+    /// attention output, pre-FFN post_attention_norm and tokenizer rules).
+    /// </summary>
+    public bool IsQwen35 =>
+        Architecture?.StartsWith("qwen35", StringComparison.OrdinalIgnoreCase) == true ||
+        IsSensenovaLoop;
 
     /// <summary>True for ZONOS3's Full AttnRes residual bank.</summary>
     public bool UsesFullAttnRes => Architecture?.StartsWith("zonos3", StringComparison.OrdinalIgnoreCase) == true;
@@ -698,14 +839,54 @@ public sealed record ModelConfig
 
     public void Validate()
     {
+        if (NumLoops < 1)
+            throw new InvalidOperationException($"NumLoops must be >= 1 (was {NumLoops}).");
+        if (LoopEnd < -1)
+            throw new InvalidOperationException($"LoopEnd must be -1 or a layer index (was {LoopEnd}).");
+        if (LoopStart < 0)
+            throw new InvalidOperationException($"LoopStart must be >= 0 (was {LoopStart}).");
+        if (VocabSize <= 0) throw new InvalidOperationException("VocabSize must be > 0.");
+        if (HiddenDim <= 0) throw new InvalidOperationException("HiddenDim must be > 0.");
+        if (NumLayers <= 0) throw new InvalidOperationException("NumLayers must be > 0.");
+        int loopEnd = ResolvedLoopEnd;
+        if (loopEnd <= LoopStart || loopEnd > NumLayers)
+            throw new InvalidOperationException(
+                $"Loop interval [{LoopStart}, {loopEnd}) is invalid for NumLayers={NumLayers}.");
+        long logicalLayers = IsLooped
+            ? (long)LoopStart + (long)(loopEnd - LoopStart) * NumLoops + (NumLayers - loopEnd)
+            : NumLayers;
+        if (logicalLayers > int.MaxValue)
+            throw new InvalidOperationException(
+                $"NumLayers ({NumLayers}) x NumLoops ({NumLoops}) exceeds the supported layer count.");
+        if (NextnPredictLayers > 0 && NumLoops > 1)
+            throw new InvalidOperationException(
+                "Looped models (NumLoops > 1) with MTP draft layers (NextnPredictLayers > 0) are not supported.");
         if (NextnPredictLayers < 0)
             throw new InvalidOperationException($"NextnPredictLayers must be >= 0 (was {NextnPredictLayers}).");
         if (NextnPredictLayers >= NumLayers)
             throw new InvalidOperationException(
                 $"NextnPredictLayers ({NextnPredictLayers}) must be smaller than the trunk layer count ({NumLayers}).");
-        if (VocabSize <= 0) throw new InvalidOperationException("VocabSize must be > 0.");
-        if (HiddenDim <= 0) throw new InvalidOperationException("HiddenDim must be > 0.");
-        if (NumLayers <= 0) throw new InvalidOperationException("NumLayers must be > 0.");
+        if (HasMhc || MhcStart >= 0 || MhcEnd >= 0)
+        {
+            if (MhcStreams is not (2 or 4))
+                throw new InvalidOperationException($"MhcStreams must be 2 or 4 (was {MhcStreams}).");
+            if (MhcStart < 0 || MhcEnd <= MhcStart || MhcEnd > NumLayers)
+                throw new InvalidOperationException(
+                    $"mHC interval [{MhcStart}, {MhcEnd}) is invalid for NumLayers={NumLayers}.");
+            if (MhcIterations < 1)
+                throw new InvalidOperationException($"MhcIterations must be >= 1 (was {MhcIterations}).");
+            if (!float.IsFinite(MhcPreScale) || MhcPreScale <= 0f)
+                throw new InvalidOperationException($"MhcPreScale must be finite and > 0 (was {MhcPreScale}).");
+            int[] boundaries = IsLooped
+                ? [0, LoopStart, loopEnd, NumLayers]
+                : [0, NumLayers];
+            bool fits = false;
+            for (int i = 0; i + 1 < boundaries.Length; i++)
+                if (boundaries[i] <= MhcStart && MhcEnd <= boundaries[i + 1]) fits = true;
+            if (!fits)
+                throw new InvalidOperationException(
+                    $"mHC interval [{MhcStart}, {MhcEnd}) crosses a loop phase boundary.");
+        }
         if (NumHeads <= 0) throw new InvalidOperationException("NumHeads must be > 0.");
         if (NumKvHeads <= 0) throw new InvalidOperationException("NumKvHeads must be > 0.");
         if (FfnDim <= 0) throw new InvalidOperationException("FfnDim must be > 0.");
@@ -845,7 +1026,7 @@ public sealed record ModelConfig
 
         // Bytes per token position in one layer: keys + values, each float32
         long bytesPerPosition = (long)config.NumKvHeads * hd * sizeof(float) * 2;
-        long perLayer = bytesPerPosition * config.NumLayers * rows;
+        long perLayer = bytesPerPosition * config.NumLogicalLayers * rows;
         long totalBytes = perLayer * effectiveLen;
 
         // Use at most 40% of available memory for KV cache (leaves room for

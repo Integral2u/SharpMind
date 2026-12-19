@@ -58,6 +58,10 @@ public sealed class BackpropEngine : IDisposable
         ArgumentNullException.ThrowIfNull(mapping);
         ArgumentNullException.ThrowIfNull(parameters);
         ArgumentNullException.ThrowIfNull(config);
+        if (model.Config.IsLooped)
+            throw new NotSupportedException(
+                "Training a looped model (including LoRA) is not supported; the shared weights " +
+                "would need gradients accumulated across every loop. Load it for inference instead.");
 
         _model = model;
         _mapping = mapping;

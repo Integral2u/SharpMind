@@ -164,28 +164,34 @@ public sealed class MedusaGenerator<T> : IGenerator<T> where T : IKVCacheBuilder
         }
         else
         {
-            int numLayers = model.Config.NumLayers;
+            int numLayers = model.Config.NumLogicalLayers;
             int maxSeqLen = ModelConfig.ComputeMaxCacheLength(model.Config, maxCacheLen);
             int numKvHeads = model.Config.NumKvHeads;
 
             _caches = new IKVCache[numLayers];
             for (int i = 0; i < numLayers; i++)
-                _caches[i] = model.Config.IsShortConvLayer(i)
+            {
+                int phys = model.Config.PhysicalLayerIndex(i);
+                _caches[i] = model.Config.IsShortConvLayer(phys)
                     ? new ShortConvCache(model.Config.ShortConvCacheLength - 1, model.Config.HiddenDim, 1, maxSeqLen)
-                    : model.Config.IsRecurrentLayer(i)
+                    : model.Config.IsRecurrentLayer(phys)
                         ? new DeltaNetCache(model.Config.SsmConvKernel, model.Config.SsmConvDim,
                             model.Config.SsmTimeStepRank, model.Config.SsmStateSize,
                             model.Config.SsmValueHeadDim, 1, maxSeqLen)
                         : model.Config.IsMla
                             ? new T().CreateMlaKvCache(1, maxSeqLen,
                                 model.Config.KvLoraRank + model.Config.MlaRopeHeadDim)
-                            : new T().CreateKVCache(1, numKvHeads, maxSeqLen, model.Config.HeadDimForLayer(i));
+                            : new T().CreateKVCache(1, numKvHeads, maxSeqLen, model.Config.HeadDimForLayer(phys));
+            }
         }
 
+        // Looped blocks rewind their scratch after each logical layer, so their
+        // workspace only needs one layer's budget (see DecoderArch.Forward).
+        int workspaceLayers = model.Config.IsLooped ? 1 : model.Config.NumLogicalLayers;
         _workspace = MemoryHelpers.CreateWorkspace(
             Workspace.CalculateRequiredSize(
                 model.Config.HiddenDim, model.Config.FfnDim, model.Config.VocabSize,
-                model.Config.NumLayers, model.Config.MaxSeqLen));
+                workspaceLayers, model.Config.MaxSeqLen));
 
         _defaultRng = seed.HasValue ? new Random(seed.Value) : Random.Shared;
         _normedHiddenScratch = new float[model.Config.HiddenDim];

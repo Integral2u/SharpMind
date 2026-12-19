@@ -9,6 +9,7 @@ using SharpMind.Inference;
 using SharpMind.Inference.Chat;
 using SharpMind.Inference.Grammar;
 using SharpMind.Server.Protocol;
+using SharpMind.Server.Features;
 
 namespace SharpMind.Server;
 
@@ -208,6 +209,7 @@ public sealed class SharpMindService : IAsyncDisposable
         var prefixCache = app.Services.GetRequiredService<PrefixCache>();
         var modelLeases = app.Services.GetRequiredService<ModelLeaseService>();
         var batchService = app.Services.GetRequiredService<BatchService>();
+        var featureService = app.Services.GetRequiredService<IFeatureService>();
 
         // Capacity is part of health: a server that is queueing is up, but a
         // caller deciding whether to send work wants to know.
@@ -221,6 +223,9 @@ public sealed class SharpMindService : IAsyncDisposable
                 queued = gate.Queued,
                 maxGenerating = gate.MaxConcurrent,
                 maxQueued = gate.MaxQueued,
+                generator = "standard",
+                kvCache = options.KvCache.ToString(),
+                chatBatching = options.BatchChatCompletions,
                 prefixCache = new
                 {
                     enabled = prefixCache.Enabled,
@@ -239,6 +244,40 @@ public sealed class SharpMindService : IAsyncDisposable
                     averageBatchSize = batch.AverageBatchSize,
                 },
             });
+        });
+
+        // Hosted-inference availability. Studio polls these at startup and keeps
+        // its current configuration when nothing is available. Every response is
+        // a typed status (200/202); unknown features are reported, not thrown.
+        app.MapGet("/v1/features/{feature}", async (string feature, string? userId, CancellationToken ct) =>
+            Results.Ok(await featureService.GetStatusAsync(feature, userId, ct)));
+
+        app.MapGet("/v1/entitlements", async (string? userId, CancellationToken ct) =>
+            Results.Ok(await featureService.GetEntitlementsAsync(userId, ct)));
+
+        // Idempotent warm-up. 202 signals "accepted; poll for state"; the body
+        // carries the current state and ETA so a caller can render it directly.
+        app.MapPost("/v1/features/{feature}/ensure", async (string feature, string? userId, CancellationToken ct) =>
+            Results.Json(await featureService.EnsureAsync(feature, userId, ct), statusCode: 202));
+
+        app.MapGet("/v1/usage", async (string? userId, CancellationToken ct) =>
+            Results.Ok(await featureService.GetUsageAsync(userId, ct)));
+
+        // Per-tier model catalog: availability, limits, defaults, low/medium/max
+        // presets and TTS voices. Studio filters by the user's entitlement tier.
+        app.MapGet("/v1/catalog", async (string? userId, CancellationToken ct) =>
+            Results.Ok(await featureService.GetCatalogAsync(userId, ct)));
+
+        app.MapGet("/v1/catalog/{model}", async (string model, string? userId, CancellationToken ct) =>
+        {
+            var catalog = await featureService.GetCatalogAsync(userId, ct);
+            var entry = catalog.Models.FirstOrDefault(entry =>
+                string.Equals(entry.Id, model, StringComparison.OrdinalIgnoreCase));
+            return entry is null
+                ? Results.Json(
+                    new { error = new { message = $"Model '{model}' is not in the catalog.", type = "not_found" } },
+                    statusCode: 404)
+                : Results.Ok(entry);
         });
 
         // Operational extension (not part of the OpenAI spec). Schedules a

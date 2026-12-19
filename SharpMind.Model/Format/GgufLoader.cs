@@ -253,8 +253,8 @@ public sealed class GgufLoader(QuantizationOps qOps, string path, ModelConfig co
 
         if (arch.Equals("asr", StringComparison.OrdinalIgnoreCase))
             throw new NotSupportedException(
-                "This file uses the 'asr' encoder-decoder architecture (for example Nemotron ASR). " +
-                "SharpMind runs decoder-only text models; its audio encoder/decoder frontend is not implemented yet.");
+                "This file is a Nemotron ASR speech model (general.architecture='asr'). " +
+                "Load it with SharpMind.Model.Asr.NemotronAsrRuntime; the decoder-only text loader does not apply.");
         if (arch.Equals("clip", StringComparison.OrdinalIgnoreCase))
             throw new NotSupportedException(
                 "This file is a multimodal projector (mmproj), not a chat model. " +
@@ -320,6 +320,62 @@ public sealed class GgufLoader(QuantizationOps qOps, string path, ModelConfig co
         }
         numLayers -= nextnPredictLayers;
 
+        // Looped transformers start with block_count as the execution-slot
+        // count. Ouro/Nanbeige repeat their whole physical stack via num_loops;
+        // SenseNova-Loop repeats only [loop.start, loop.end) loop.count times
+        // and names post-loop tensors by their execution slot, so recover the
+        // distinct physical layer count from the metadata before loading.
+        bool isSensenovaLoop = arch.Equals("sensenova_loop", StringComparison.OrdinalIgnoreCase);
+        bool loopedArch = arch.Equals("ouro", StringComparison.OrdinalIgnoreCase) ||
+                          arch.Equals("nanbeige", StringComparison.OrdinalIgnoreCase) ||
+                          isSensenovaLoop;
+        int numLoops = 1;
+        int loopStart = 0;
+        int loopEnd = -1;
+        bool skipLoopFinalNorm = false;
+        if (isSensenovaLoop)
+        {
+            long rawLoopStart = meta.GetLong($"{arch}.loop.start", -1);
+            long rawLoopEnd = meta.GetLong($"{arch}.loop.end", -1);
+            long rawLoopCount = meta.GetLong($"{arch}.loop.count", -1);
+            if (rawLoopStart < 0 || rawLoopEnd <= rawLoopStart || rawLoopCount < 1 ||
+                rawLoopStart > int.MaxValue || rawLoopEnd > int.MaxValue || rawLoopCount > int.MaxValue)
+                throw new InvalidDataException(
+                    $"'{arch}' loop settings are invalid (start={rawLoopStart}, end={rawLoopEnd}, count={rawLoopCount}).");
+            int start = (int)rawLoopStart;
+            int end = (int)rawLoopEnd;
+            int count = (int)rawLoopCount;
+            long loopedSlots = start + (long)(end - start) * count;
+            if (end > numLayers || loopedSlots > numLayers)
+                throw new InvalidDataException(
+                    $"'{arch}' loop range [{start}, {end}) x {count} exceeds the {numLayers} trunk block slots.");
+            int postCount = (int)(numLayers - loopedSlots);
+            numLayers = checked(end + postCount);
+            loopStart = start;
+            loopEnd = end;
+            numLoops = count;
+            // SenseNova-Loop applies the shared final norm once after every
+            // execution; only its loop interval repeats, without extra norms.
+            skipLoopFinalNorm = true;
+            // The release GGUF carries an optional MTP draft block in the slot
+            // after the post-loop layers. Looped MTP is unsupported in 1.1.4,
+            // so ignore that draft block and load the 56-execution trunk.
+            nextnPredictLayers = 0;
+        }
+        else
+        {
+            long rawNumLoops = meta.GetLong($"{arch}.num_loops", 1);
+            if (rawNumLoops < 1 || rawNumLoops > int.MaxValue)
+                throw new InvalidDataException($"'{arch}.num_loops' must be a positive 32-bit integer (was {rawNumLoops}).");
+            if (rawNumLoops > 1 && !loopedArch)
+                throw new NotSupportedException(
+                    $"'{arch}.num_loops' = {rawNumLoops} is a looped transformer, but architecture '{arch}' " +
+                    "is not supported by SharpMind's loop unrolling (supported: ouro, nanbeige, sensenova_loop).");
+            numLoops = (int)rawNumLoops;
+            skipLoopFinalNorm = loopedArch &&
+                meta.GetLong($"{arch}.skip_loop_final_norm", 0) != 0;
+        }
+
         float ropeTheta = meta.GetFloat($"{arch}.rope.freq_base",
                           meta.GetFloat("rope_theta",
                           meta.GetFloat("rope.freq_base", 10_000f)));
@@ -363,8 +419,9 @@ public sealed class GgufLoader(QuantizationOps qOps, string path, ModelConfig co
         float? attentionScale = arch.StartsWith("gemma4", StringComparison.OrdinalIgnoreCase) ? 1.0f : null;
 
         // Qwen3.5 hybrid Gated DeltaNet (linear-attention) layers. The metadata
-        // names come straight from llama.cpp's qwen35 loader.
-        bool isQwen35 = arch.StartsWith("qwen35", StringComparison.OrdinalIgnoreCase);
+        // names come straight from llama.cpp's qwen35 loader; SenseNova-Loop is
+        // a Qwen3.5-compatible hybrid with an additional looped mHC interval.
+        bool isQwen35 = arch.StartsWith("qwen35", StringComparison.OrdinalIgnoreCase) || isSensenovaLoop;
         long rawSsmConv = meta.GetLong($"{arch}.ssm.conv_kernel", -1);
         int ssmConvKernel = rawSsmConv > 0 ? (int)rawSsmConv : 0;
         long rawSsmInner = meta.GetLong($"{arch}.ssm.inner_size", -1);
@@ -379,6 +436,40 @@ public sealed class GgufLoader(QuantizationOps qOps, string path, ModelConfig co
         int? fullAttentionInterval = rawFullAttentionInterval > 0
             ? (int)rawFullAttentionInterval
             : ssmInnerSize > 0 ? 4 : null;
+
+        // SenseNova-Loop's two/four-stream mHC residual routing inside the
+        // looped block. Only metadata-driven; no other architecture uses it.
+        int mhcStart = -1;
+        int mhcEnd = -1;
+        int mhcStreams = 0;
+        int mhcIterations = 20;
+        bool mhcFixedIdentity = false;
+        float mhcPreScale = 1f;
+        if (isSensenovaLoop)
+        {
+            long rawMhcStreams = meta.GetLong($"{arch}.mhc.streams", 0);
+            if (rawMhcStreams > 0)
+            {
+                long rawMhcStart = meta.GetLong($"{arch}.mhc.start", -1);
+                long rawMhcEnd = meta.GetLong($"{arch}.mhc.end", -1);
+                long rawMhcIterations = meta.GetLong($"{arch}.mhc.iterations", 20);
+                long rawMhcFixed = meta.GetLong($"{arch}.mhc.fixed_identity", 0);
+                float rawMhcPreScale = meta.GetFloat($"{arch}.mhc.pre_scale", 1f);
+                if (rawMhcStreams is not (2 or 4) ||
+                    rawMhcStart < 0 || rawMhcEnd <= rawMhcStart || rawMhcEnd > numLayers ||
+                    rawMhcIterations < 1 || rawMhcIterations > int.MaxValue ||
+                    !float.IsFinite(rawMhcPreScale) || rawMhcPreScale <= 0f)
+                    throw new InvalidDataException(
+                        $"'{arch}' mHC settings are invalid (start={rawMhcStart}, end={rawMhcEnd}, " +
+                        $"streams={rawMhcStreams}, iterations={rawMhcIterations}, pre_scale={rawMhcPreScale}).");
+                mhcStart = (int)rawMhcStart;
+                mhcEnd = (int)rawMhcEnd;
+                mhcStreams = (int)rawMhcStreams;
+                mhcIterations = (int)rawMhcIterations;
+                mhcFixedIdentity = rawMhcFixed != 0;
+                mhcPreScale = rawMhcPreScale;
+            }
+        }
 
         // GetString returns "" for an absent key; keep the config null so the SMM->GGUF
         // converter omits the key (llama.cpp treats an empty scaling type as an error).
@@ -556,6 +647,16 @@ public sealed class GgufLoader(QuantizationOps qOps, string path, ModelConfig co
             VocabSize = vocabSize,
             HiddenDim = hiddenDim,
             NumLayers = numLayers,
+            NumLoops = numLoops,
+            LoopStart = loopStart,
+            LoopEnd = loopEnd,
+            SkipLoopFinalNorm = skipLoopFinalNorm,
+            MhcStart = mhcStart,
+            MhcEnd = mhcEnd,
+            MhcStreams = mhcStreams,
+            MhcIterations = mhcIterations,
+            MhcFixedIdentity = mhcFixedIdentity,
+            MhcPreScale = mhcPreScale,
             NextnPredictLayers = nextnPredictLayers,
             NumHeads = numHeads,
             NumKvHeads = numKvHeads,

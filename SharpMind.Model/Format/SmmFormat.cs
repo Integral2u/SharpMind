@@ -92,11 +92,12 @@ public sealed class SmmWriteOptions
     /// Target weight dtype for a training (F32) export. <see langword="null"/> or
     /// <see cref="QuantDType.F32"/> keeps the trained weights at full float —
     /// the safe default. <see cref="QuantDType.F16"/> halves size with no block
-    /// layout concerns. <see cref="QuantDType.Q8_0"/> / <see cref="QuantDType.Q4_0"/>
-    /// are supported only when every tensor dimension is a multiple of 32 (the
-    /// block layouts the quantized kernels expect); otherwise a clear error is
-    /// thrown and F16/F32 is recommended. Tensors that are already quantized
-    /// (e.g. GGUF conversion) are never re-quantized.
+    /// layout concerns. Legacy <see cref="QuantDType.Q8_0"/> / <see cref="QuantDType.Q4_0"/>
+    /// need every tensor dimension to be a multiple of 32, while the K-quants
+    /// (Q2_K..Q8_K) and practical I-quants (IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS)
+    /// require complete 256/32-value blocks; the quantizers fall back to F16 or
+    /// complain when a tensor cannot be encoded. Tensors that are already
+    /// quantized (e.g. GGUF conversion) are never re-quantized.
     /// </summary>
     public QuantDType? QuantizationLevel { get; init; }
 

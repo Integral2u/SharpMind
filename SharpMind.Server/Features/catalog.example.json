@@ -1,0 +1,185 @@
+{
+  "tier": "Low",
+  "displayName": "Starter",
+  "models": [
+    {
+      "id": "qwen2.5-coder-7b-instruct-q4_k_m.gguf",
+      "displayName": "Qwen2.5 Coder 7B",
+      "modality": "chat",
+      "description": "Code-focused 7B model. GPU recommended.",
+      "tiers": [ "Low", "Medium", "High" ],
+      "capabilities": [ "chat", "streaming", "tools", "json" ],
+      "limits": {
+        "contextTokens": 8192,
+        "maxOutputTokens": 4096,
+        "maxConcurrentPerUser": 1,
+        "maxSessionsPerUser": 2,
+        "maxTierConcurrency": 4
+      },
+      "defaults": {
+        "quality": "medium",
+        "contextTokens": 4096,
+        "maxTokens": 1024,
+        "temperature": 0.2
+      },
+      "options": [
+        {
+          "key": "quality",
+          "label": "Quality",
+          "type": "enum",
+          "default": "medium",
+          "description": "Trade speed for context and output length.",
+          "choices": [
+            { "value": "low", "label": "Low", "description": "Fastest, 2K context." },
+            { "value": "medium", "label": "Medium", "description": "Balanced, 4K context." },
+            { "value": "max", "label": "Max", "description": "Longest context and output." }
+          ]
+        },
+        {
+          "key": "contextTokens",
+          "label": "Context",
+          "type": "enum",
+          "default": "4096",
+          "choices": [
+            { "value": "2048", "label": "2K" },
+            { "value": "4096", "label": "4K" },
+            { "value": "8192", "label": "8K" }
+          ]
+        },
+        {
+          "key": "maxTokens",
+          "label": "Max output",
+          "type": "int",
+          "default": 1024,
+          "min": 64,
+          "max": 4096
+        },
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "type": "float",
+          "default": 0.2,
+          "min": 0.0,
+          "max": 1.5
+        }
+      ],
+      "presets": [
+        {
+          "id": "low",
+          "label": "Low",
+          "description": "Fastest; short answers.",
+          "values": { "quality": "low", "contextTokens": 2048, "maxTokens": 512, "temperature": 0.1 }
+        },
+        {
+          "id": "medium",
+          "label": "Medium",
+          "description": "Balanced default.",
+          "values": { "quality": "medium", "contextTokens": 4096, "maxTokens": 1024, "temperature": 0.2 }
+        },
+        {
+          "id": "max",
+          "label": "Max",
+          "description": "Longest context and output; slowest.",
+          "values": { "quality": "max", "contextTokens": 8192, "maxTokens": 4096, "temperature": 0.2 }
+        }
+      ],
+      "voices": []
+    },
+    {
+      "id": "qwen2.5-coder-14b-instruct-q4_k_m.gguf",
+      "displayName": "Qwen2.5 Coder 14B",
+      "modality": "chat",
+      "description": "Placeholder for High/Custom. Validate on the chosen GPU before enabling.",
+      "tiers": [ "High", "Custom" ],
+      "capabilities": [ "chat", "streaming", "tools", "json" ],
+      "limits": {
+        "contextTokens": 16384,
+        "maxOutputTokens": 8192,
+        "maxConcurrentPerUser": 1,
+        "maxSessionsPerUser": 2,
+        "maxTierConcurrency": 2
+      },
+      "defaults": { "quality": "medium", "contextTokens": 8192, "maxTokens": 2048, "temperature": 0.2 },
+      "options": [
+        {
+          "key": "quality",
+          "label": "Quality",
+          "type": "enum",
+          "default": "medium",
+          "choices": [
+            { "value": "low", "label": "Low" },
+            { "value": "medium", "label": "Medium" },
+            { "value": "max", "label": "Max" }
+          ]
+        },
+        { "key": "contextTokens", "label": "Context", "type": "int", "default": 8192, "min": 2048, "max": 16384 },
+        { "key": "maxTokens", "label": "Max output", "type": "int", "default": 2048, "min": 64, "max": 8192 },
+        { "key": "temperature", "label": "Temperature", "type": "float", "default": 0.2, "min": 0.0, "max": 1.5 }
+      ],
+      "presets": [],
+      "voices": []
+    },
+    {
+      "id": "ZONOS3-Mini-Q8_0.gguf",
+      "displayName": "Zonos3 Mini TTS",
+      "modality": "tts",
+      "description": "Text-to-speech. Voice IDs are illustrative until the runtime publishes its list.",
+      "tiers": [ "Medium", "High" ],
+      "capabilities": [ "tts", "streaming" ],
+      "limits": {
+        "maxOutputTokens": 4096,
+        "maxConcurrentPerUser": 1,
+        "maxSessionsPerUser": 1,
+        "maxTierConcurrency": 2
+      },
+      "defaults": { "voice": "narrator", "speed": 1.0 },
+      "options": [
+        {
+          "key": "voice",
+          "label": "Voice",
+          "type": "enum",
+          "default": "narrator",
+          "choices": [
+            { "value": "narrator", "label": "Narrator" },
+            { "value": "conversational", "label": "Conversational" },
+            { "value": "calm", "label": "Calm" }
+          ]
+        },
+        { "key": "speed", "label": "Speed", "type": "float", "default": 1.0, "min": 0.5, "max": 2.0 }
+      ],
+      "presets": [
+        { "id": "default", "label": "Default", "values": { "voice": "narrator", "speed": 1.0 } }
+      ],
+      "voices": [
+        { "id": "narrator", "label": "Narrator", "language": "en", "gender": "neutral", "description": "Clear long-form reading." },
+        { "id": "conversational", "label": "Conversational", "language": "en", "gender": "neutral", "description": "Short, natural replies." },
+        { "id": "calm", "label": "Calm", "language": "en", "gender": "neutral", "description": "Slower, softer delivery." }
+      ]
+    },
+    {
+      "id": "parakeet-tdt-0.6b-v3.q8_0.gguf",
+      "displayName": "Parakeet TDT 0.6B",
+      "modality": "asr",
+      "description": "Speech-to-text. Language list is illustrative until the runtime publishes it.",
+      "tiers": [ "Medium", "High" ],
+      "capabilities": [ "asr", "streaming" ],
+      "limits": { "maxConcurrentPerUser": 1, "maxSessionsPerUser": 1 },
+      "defaults": { "language": "auto" },
+      "options": [
+        {
+          "key": "language",
+          "label": "Language",
+          "type": "enum",
+          "default": "auto",
+          "choices": [
+            { "value": "auto", "label": "Auto" },
+            { "value": "en", "label": "English" },
+            { "value": "mi", "label": "Māori" }
+          ]
+        }
+      ],
+      "presets": [],
+      "voices": []
+    }
+  ]
+}

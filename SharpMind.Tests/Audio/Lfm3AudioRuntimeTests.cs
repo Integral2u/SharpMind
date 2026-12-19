@@ -73,4 +73,11 @@ public sealed class Lfm3AudioRuntimeTests
         Assert.Equal("", Lfm3AudioRuntime.MergeTranscripts([]));
         Assert.Equal("", Lfm3AudioRuntime.MergeTranscripts(["", " "]));
     }
+
+    [Fact]
+    public void ImplementsTheCommonAsrContract()
+    {
+        Assert.True(typeof(IAsrRuntime).IsAssignableFrom(typeof(Lfm3AudioRuntime)));
+        Assert.Equal(16_000, Lfm3AudioRuntime.InputSampleRate);
+    }
 }

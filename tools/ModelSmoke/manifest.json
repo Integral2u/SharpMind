@@ -1,0 +1,208 @@
+{
+  "cases": [
+    {
+      "name": "nemotron-batch",
+      "kind": "asr",
+      "model": "nemotron-3.5-asr-streaming-0.6b.q8_0.gguf",
+      "audio": "speech-064555.wav",
+      "language": "en-US",
+      "words": true,
+      "expect": ["hello"]
+    },
+    {
+      "name": "nemotron-stream",
+      "kind": "asr-stream",
+      "model": "nemotron-3.5-asr-streaming-0.6b.q8_0.gguf",
+      "audio": "speech-064555.wav",
+      "language": "en-US",
+      "expect": ["hello"]
+    },
+    {
+      "name": "nemotron-jfk",
+      "kind": "asr",
+      "model": "nemotron-3.5-asr-streaming-0.6b.q8_0.gguf",
+      "audio": "LFM3-Audio-2B/jfk-6s.wav",
+      "language": "en-US",
+      "expect": ["ask", "americans"]
+    },
+    {
+      "name": "parakeet-v3-batch",
+      "kind": "asr",
+      "model": "parakeet-tdt-0.6b-v3.q8_0.gguf",
+      "audio": "speech-064555.wav",
+      "words": true,
+      "expect": ["hello"]
+    },
+    {
+      "name": "parakeet-110m-batch",
+      "kind": "asr",
+      "model": "parakeet-tdt_ctc-110m.q8_0.gguf",
+      "audio": "speech-064555.wav",
+      "expect": ["hello"]
+    },
+    {
+      "name": "parakeet-110m-ctc",
+      "kind": "asr",
+      "model": "parakeet-tdt_ctc-110m.q8_0.gguf",
+      "audio": "speech-064555.wav",
+      "decode": "ctc",
+      "expect": ["hello"]
+    },
+    {
+      "name": "parakeet-1.1b-batch",
+      "kind": "asr",
+      "model": "parakeet-tdt_ctc-1.1b.q8_0.gguf",
+      "audio": "speech-064555.wav",
+      "expect": ["hello"]
+    },
+    {
+      "name": "parakeet-ctc-0.6b",
+      "kind": "asr",
+      "model": "parakeet-ctc-0.6b-Q8_0.gguf",
+      "audio": "speech-064555.wav",
+      "decode": "ctc",
+      "expect": ["hello"]
+    },
+    {
+      "name": "parakeet-ctc-1.1b",
+      "kind": "asr",
+      "model": "parakeet-ctc-1.1b-Q8_0.gguf",
+      "audio": "speech-064555.wav",
+      "decode": "ctc",
+      "expect": ["hello"]
+    },
+    {
+      "name": "parakeet-rnnt-0.6b",
+      "kind": "asr",
+      "model": "parakeet-rnnt-0.6b-Q8_0.gguf",
+      "audio": "speech-064555.wav",
+      "expect": ["hello"]
+    },
+    {
+      "name": "parakeet-rnnt-1.1b",
+      "kind": "asr",
+      "model": "parakeet-rnnt-1.1b-Q8_0.gguf",
+      "audio": "speech-064555.wav",
+      "expect": ["hello"]
+    },
+    {
+      "name": "lfm3-audio-batch",
+      "kind": "asr-llm",
+      "model": "LFM3-Audio-2B-Q8_0.gguf",
+      "projector": "LFM3-Audio-2B/mmproj-LFM3-Audio-2B-Q8_0.gguf",
+      "audio": "speech-064555.wav",
+      "expect": ["hello"]
+    },
+    {
+      "name": "qwen3-asr-hello",
+      "kind": "asr-qwen3",
+      "model": "Qwen3-ASR-0.6B/Qwen3-ASR-0.6B-Q8_0.gguf",
+      "projector": "Qwen3-ASR-0.6B/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf",
+      "audio": "speech-064555.wav",
+      "language": "en",
+      "maxTokens": 64,
+      "expect": ["hello"]
+    },
+    {
+      "name": "qwen3-asr-jfk",
+      "kind": "asr-qwen3",
+      "model": "Qwen3-ASR-0.6B/Qwen3-ASR-0.6B-Q8_0.gguf",
+      "projector": "Qwen3-ASR-0.6B/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf",
+      "audio": "LFM3-Audio-2B/jfk-6s.wav",
+      "language": "en",
+      "maxTokens": 64,
+      "expect": ["ask", "americans"]
+    },
+    {
+      "name": "silero-vad-hello",
+      "kind": "vad",
+      "model": "silero-vad-v6.2-F32.gguf",
+      "audio": "speech-064555.wav",
+      "expectSpeech": true
+    },
+    {
+      "name": "silero-vad-silence",
+      "kind": "vad",
+      "model": "silero-vad-v6.2-F32.gguf",
+      "audio": "LFM3-Audio-2B/silence-4s.wav",
+      "expectSpeech": false
+    },
+    {
+      "name": "zonos3-tts",
+      "kind": "tts",
+      "model": "ZONOS3-Mini-Q8_0.gguf",
+      "projector": "mmproj-ZONOS3-Mini-F16.gguf",
+      "text": "Hello from the new text to speech runtime.",
+      "maxFrames": 512,
+      "minAudioSeconds": 1.5
+    },
+    {
+      "name": "zonos3-roundtrip",
+      "kind": "tts-roundtrip",
+      "model": "ZONOS3-Mini-Q8_0.gguf",
+      "projector": "mmproj-ZONOS3-Mini-F16.gguf",
+      "text": "Hello from the new text to speech runtime.",
+      "maxFrames": 512,
+      "asrModel": "parakeet-tdt-0.6b-v3.q8_0.gguf",
+      "expect": ["text", "speech", "runtime"]
+    },
+    {
+      "name": "qwen3-text",
+      "kind": "text",
+      "model": "Qwen3-0.6B-Q8_0.gguf",
+      "text": "The capital of France is",
+      "maxTokens": 12,
+      "expect": ["paris"]
+    },
+    {
+      "name": "qwen3-q8-chat",
+      "kind": "text",
+      "model": "Qwen3-0.6B-Q8_0.gguf",
+      "chat": true,
+      "text": "What is the capital of France?",
+      "maxTokens": 32,
+      "expect": ["paris"]
+    },
+    {
+      "name": "qwen3-iq3xxs-chat",
+      "kind": "text",
+      "model": "Qwen3-0.6B-UD-IQ3_XXS.gguf",
+      "chat": true,
+      "text": "What is the capital of France?",
+      "maxTokens": 32,
+      "expect": ["paris"]
+    },
+    {
+      "name": "qwen3-iq1m-chat",
+      "kind": "text",
+      "model": "Qwen3-0.6B-UD-IQ1_M.gguf",
+      "chat": true,
+      "text": "What is the capital of France?",
+      "maxTokens": 16
+    },
+    {
+      "name": "qwen35-q1_0-chat",
+      "kind": "text",
+      "model": "Qwen3.5-0.8B-Q1_0.gguf",
+      "chat": true,
+      "text": "What is the capital of France?",
+      "maxTokens": 16
+    },
+    {
+      "name": "ouro-1.4b-text",
+      "kind": "text",
+      "model": "Ouro-1.4B-Q4_K_M.gguf",
+      "text": "The capital of France is",
+      "maxTokens": 8,
+      "expect": ["paris"]
+    },
+    {
+      "name": "nanbeige-4.2-text",
+      "kind": "text",
+      "model": "Nanbeige4.2-3B-Q4_K_M.gguf",
+      "text": "The capital of France is",
+      "maxTokens": 8,
+      "expect": ["paris"]
+    }
+  ]
+}

@@ -67,17 +67,25 @@ public class GpuStepProfilerTests
     [Fact]
     public void SnapshotIsOrderedByCost()
     {
-        var p = Enabled();
-        p.BeginStep();
-        p.Mark("cheap");
-        GpuTestDevice.Device.Synchronize();
-        Thread.Sleep(15);                 // the only way to make one phase reliably dearer
-        p.Mark("dear");
-        p.EndStep();
+        // Wall-clock ordering is inherently racy on a loaded machine: the "cheap" phase
+        // can absorb a scheduler stall. A deliberately long second phase plus a retry
+        // keeps the check meaningful without turning a busy CI worker into a failure.
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            var p = Enabled();
+            p.BeginStep();
+            p.Mark("cheap");
+            GpuTestDevice.Device.Synchronize();
+            Thread.Sleep(100);            // the only way to make one phase reliably dearer
+            p.Mark("dear");
+            p.EndStep();
 
-        var phases = p.Snapshot();
-        Assert.Equal("dear", phases[0].Name);
-        Assert.True(phases[0].TotalMs > phases[1].TotalMs);
+            var phases = p.Snapshot();
+            if (phases[0].Name == "dear" && phases[0].TotalMs > phases[1].TotalMs)
+                return;
+        }
+
+        Assert.True(false, "profiler did not order the deliberately longer phase first after 3 attempts");
     }
 
     [Fact]

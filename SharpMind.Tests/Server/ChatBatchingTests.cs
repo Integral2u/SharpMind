@@ -23,13 +23,13 @@ namespace SharpMind.Tests.Server;
 [Collection("Non-Parallel")]
 public sealed class ChatBatchingTests
 {
-    private static async Task WithServerAsync(bool batchChat, Func<HttpClient, WebApplication, Task> test)
+    private static async Task WithServerAsync(bool batchChat, Func<HttpClient, WebApplication, Task> test, ModelConfig? config = null)
     {
         string dir = Path.Combine(Path.GetTempPath(), "sharpmind_chatbatch_" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
         try
         {
-            ExportTinyModel(Path.Combine(dir, "tiny.smm"));
+            ExportTinyModel(Path.Combine(dir, "tiny.smm"), config);
 
             await using var service = new SharpMindService(new SharpMindServerOptions
             {
@@ -96,6 +96,39 @@ public sealed class ChatBatchingTests
     /// session owns its generator/caches as before.
     /// </summary>
     [Fact]
+    public async Task LoopedModel_ChatCompletion_WorksThroughSharedBatcher()
+    {
+        var config = new ModelConfig
+        {
+            Architecture = "ouro",
+            VocabSize = 64,
+            HiddenDim = 32,
+            NumLayers = 2,
+            NumLoops = 4,
+            NumHeads = 4,
+            NumKvHeads = 2,
+            FfnDim = 64,
+            MaxSeqLen = 64,
+        };
+        await WithServerAsync(batchChat: true, async (http, app) =>
+        {
+            using var resp = await http.PostAsJsonAsync("/v1/chat/completions", ChatBody("king"));
+            string body = await resp.Content.ReadAsStringAsync();
+            Assert.True(resp.IsSuccessStatusCode, body);
+
+            using var doc = JsonDocument.Parse(body);
+            Assert.Equal(2, doc.RootElement.GetProperty("usage").GetProperty("completion_tokens").GetInt32());
+
+            var models = app.Services.GetRequiredService<ModelManager>();
+            var loaded = models.GetLoaded("tiny.smm");
+            Assert.NotNull(loaded);
+            Assert.Equal(8, loaded!.Model.Config.NumLogicalLayers);
+            var batches = app.Services.GetRequiredService<BatchService>();
+            Assert.True(batches.Get(loaded).Stats.GeneratedTokens >= 1);
+        }, config);
+    }
+
+    [Fact]
     public async Task ChatCompletion_WorksWithBatchingDisabled()
     {
         await WithServerAsync(batchChat: false, async (http, app) =>
@@ -130,10 +163,12 @@ public sealed class ChatBatchingTests
         });
     }
 
-    private static void ExportTinyModel(string smmPath)
+    private static void ExportTinyModel(string smmPath, ModelConfig? config = null)
     {
-        var cfg = ModelConfig.Learnable;
-        var sharpConfig = SharpMindConfig.Gpt with { Hardware = HardwareTier.Scalar };
+        var cfg = config ?? ModelConfig.Learnable;
+        var sharpConfig = config is null
+            ? SharpMindConfig.Gpt with { Hardware = HardwareTier.Scalar }
+            : cfg.ForModel(HardwareTier.Scalar);
         using var weights = ModelFactory.CreateForTraining(cfg, sharpConfig);
         WeightInitializer.InitializeRandomly(weights, 1234);
 

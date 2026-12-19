@@ -49,6 +49,10 @@ public sealed class LoRAModel : IDisposable
     {
         ArgumentNullException.ThrowIfNull(model);
         ArgumentNullException.ThrowIfNull(config);
+        if (model.Config.IsLooped)
+            throw new NotSupportedException(
+                "LoRA training is not supported for looped models; the shared weights would " +
+                "need gradients accumulated across every loop. Load it for inference instead.");
         _model = model;
         Config = config;
 

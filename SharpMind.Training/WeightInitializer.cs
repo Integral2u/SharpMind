@@ -52,6 +52,10 @@ public static class WeightInitializer
             FillNormal(block.Wo!.Data, rng, std);
             FillNormal(block.Wf1!.Data, rng, std);
             FillNormal(block.Wf2!.Data, rng, std);
+            if (block.MhcAttnW is { } mhcAttnW) FillNormal(mhcAttnW.Data, rng, std);
+            if (block.MhcAttnB is { } mhcAttnB) FillNormal(mhcAttnB.Data, rng, std);
+            if (block.MhcFfnW is { } mhcFfnW) FillNormal(mhcFfnW.Data, rng, std);
+            if (block.MhcFfnB is { } mhcFfnB) FillNormal(mhcFfnB.Data, rng, std);
             progress?.Report((float)++done / total);
         }
     }
