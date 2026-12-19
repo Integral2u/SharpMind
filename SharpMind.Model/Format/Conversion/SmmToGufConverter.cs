@@ -172,6 +172,13 @@ public static class SmmToGufConverter
         if (merges is { Length: > 0 })
             kv.Add(new GgufKvPair { Key = "tokenizer.ggml.merges", Value = merges });
 
+        // SentencePiece-style vocabularies (tokenizer.ggml.model = "llama")
+        // rank merges by token scores rather than an explicit merge list.
+        // Losing the scores silently changes tokenization, so carry them back.
+        float[]? scores = ParseScores(tokenizerJson);
+        if (scores is { Length: > 0 })
+            kv.Add(new GgufKvPair { Key = "tokenizer.ggml.scores", Value = scores });
+
         // llama.cpp requires tokenizer.ggml.model ("gpt2" = byte-level BPE with merges,
         // "llama" = SentencePiece scored vocab) and picks its pre-tokenizer regex from
         // tokenizer.ggml.pre, which we carry through from the source GGUF when known.
@@ -240,6 +247,24 @@ public static class SmmToGufConverter
             for (int i = 0; i < arr.Count; i++)
                 list[i] = arr[i]!.GetValue<string>();
             return list;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static float[]? ParseScores(string? tokenizerJson)
+    {
+        if (string.IsNullOrEmpty(tokenizerJson)) return null;
+        try
+        {
+            var node = JsonNode.Parse(tokenizerJson)!;
+            if (node["scores"] is not JsonArray arr || arr.Count == 0) return null;
+            var scores = new float[arr.Count];
+            for (int i = 0; i < arr.Count; i++)
+                scores[i] = arr[i]!.GetValue<float>();
+            return scores;
         }
         catch
         {

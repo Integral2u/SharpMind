@@ -509,6 +509,43 @@ public class SmmExportLoadTests : IDisposable
     }
 
     [Fact]
+    public void GgufConversion_SentencePieceScores_RoundTripForTokenizer()
+    {
+        // Nanbeige (tokenizer.ggml.model = "llama") ranks merges by per-token
+        // scores. Dropping tokenizer.ggml.scores on SMM->GGUF changes the
+        // tokenization even though the token text and tensor bytes match.
+        string[] tokens = ["<unk>", "<s>", "</s>", "▁hello", "▁world", "hello", "world"];
+        int[] types = [2, 3, 3, 1, 1, 1, 1];
+        float[] scores = [-1000f, 0f, 0f, -1.5f, -2.25f, -3f, -4f];
+        Tokenizer original = Tokenizer.FromGguf(tokens, merges: null, tokenTypes: types,
+            bosId: 1, eosId: 2, scores: scores, architecture: "llama",
+            preTokenizer: "default", tokenizerModel: "llama");
+        var config = new ModelConfig
+        {
+            Architecture = "llama",
+            VocabSize = tokens.Length,
+            HiddenDim = 32,
+            NumLayers = 1,
+            NumHeads = 4,
+            NumKvHeads = 4,
+            FfnDim = 64,
+            MaxSeqLen = 64,
+        };
+        string smmPath = Path.Combine(_temp.Path, "scores.smm");
+        SmmWriter.Write(smmPath, config, original, chatTemplate: null, tensors: [],
+            new SmmWriteOptions { Source = "test" });
+        string ggufPath = Path.Combine(_temp.Path, "scores.gguf");
+        SmmToGufConverter.Convert(smmPath, ggufPath);
+
+        var meta = GgufLoader.LoadMeta(ggufPath);
+        Assert.Equal(scores, GgufLoader.GetFloatArray(meta, "tokenizer.ggml.scores"));
+        Tokenizer? reloaded = GgufLoader.LoadTokenizerFromMeta(meta, config.VocabSize);
+        Assert.NotNull(reloaded);
+        Assert.Equal(original.ToJson(), reloaded!.ToJson());
+        Assert.Equal(original.Encode("hello world"), reloaded.Encode("hello world"));
+    }
+
+    [Fact]
     public void TrainingExport_DeclaresGgufDimOrder_InnermostFirst()
     {
         // llama.cpp checks declared dims innermost-first: token_embd/output must be
