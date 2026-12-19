@@ -51,6 +51,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   (`resident` Full load): the model loaded 32 physical layers, ran all
   56 executions, and generated coherent text for the raw continuation prompt.
 
+- **Looped GGUF-to-SMM conversion verified** - Direct `GgufToSmmConverter`
+  conversion was validated on real `Ouro-1.4B-Q4_K_M.gguf`,
+  `Nanbeige4.2-3B-Q4_K_M.gguf` and `SenseNova-Loop-9B-Q4_K_M.gguf`. The
+  resulting `.smm` files preserve architecture/loop/mHC configuration, tokenizer
+  JSON, tensor index and prompt logits bit-for-bit against the source GGUFs
+  (max abs logit diff `0`) and generate identical greedy tokens. Whole-stack
+  Ouro/Nanbeige also round-trip `GGUF -> SMM -> GGUF` with exact logit parity;
+  SenseNova-Loop's partial-loop/mHC `SMM -> GGUF` export remains explicitly
+  refused, so keep its source GGUF for export. Covered by
+  `LoopedSmmConversionTests` (direct GGUF->SMM, whole-stack round-trip and
+  SenseNova metadata/guard) plus real-model smoke.
+
 - **GPU device kernels for 1-bit/ternary formats** - Added on-device
   `DequantMatmul1Bit`/`DequantGather1Bit` kernels covering `Q1_0`, `Q2_0`,
   `PTQ1_0`, `IQ1_S`, `IQ1_M`, `TQ1_0` and `TQ2_0`. The kernels reproduce the
@@ -276,6 +288,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   path.
 
 ### Fixed
+
+- **SMM-to-GGUF kept SentencePiece tokenizer scores** - `SmmToGufConverter`
+  now carries `tokenizer.ggml.scores` from the embedded tokenizer JSON.
+  Without it, SentencePiece-style (`tokenizer.ggml.model = "llama"`) models such
+  as Nanbeige lost score-ranked merges on `SMM -> GGUF`, changing tokenization
+  even though tokens and tensor bytes matched. Pinned by a score-preserving
+  tokenizer round-trip test.
 
 - **Looped-model workspace overflow** - `StandardGenerator`, `BatchedGenerator`,
   `MedusaGenerator` and server warm-up no longer request a workspace sized for

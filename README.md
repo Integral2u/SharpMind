@@ -567,6 +567,17 @@ the release GGUF is ignored for trunk inference because looped MTP remains
 unsupported; GPU inference, streaming loading and training still fail loudly
 for all looped models.
 
+Looped GGUFs can be converted to SMM with `GgufToSmmConverter`. Direct
+GGUF-to-SMM conversion was verified on `Ouro-1.4B-Q4_K_M.gguf`,
+`Nanbeige4.2-3B-Q4_K_M.gguf` and `SenseNova-Loop-9B-Q4_K_M.gguf`: the SMM keeps
+the loop/mHC configuration, tokenizer JSON, tensor index and exact prompt
+logits (`maxAbsDiff = 0`) and generates the same greedy tokens as the source
+GGUF. Whole-stack Ouro/Nanbeige also round-trip back through `SmmToGufConverter`
+(`GGUF -> SMM -> GGUF`) with exact parity; `SmmToGufConverter` now preserves
+SentencePiece merge `scores` for Nanbeige's tokenizer. SenseNova-Loop's
+partial-loop/mHC `SMM -> GGUF` export is still refused with a clear
+`NotSupportedException`, so keep its source GGUF for export.
+
 ---
 
 ## The "JigSaw" dispatch mechanism
