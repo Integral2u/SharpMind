@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **BPE trainer scaling and duplicate-merge handling (#91)** - `BpeTrainer`
+  keeps incremental pair counts, an inverted pair-to-words index and a lazy
+  priority queue instead of rescanning every unique word on every merge, and
+  applies only the touched words; `AnalyseAsync` shares the same engine.
+  `RunBpe` now loops on actual `vocab.Size` and resolves a pair whose merged
+  token already exists without adding a duplicate token or burning a target
+  slot (matching `GrowAsync`). The Razor pilot corpus (54 MB, 22,955 docs)
+  trains to the 16,384-token vocabulary in 42.3 s on the Ryzen 3 2200U laptop
+  (previously timed out at >30 min), and parity with a brute-force reference is
+  covered on small corpora.
+
 ## [1.1.4.0] - 2026-12-19
 
 ### Added
