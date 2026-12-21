@@ -12,6 +12,9 @@ internal sealed class GpuKernels
     private readonly Action<Index1D, ArrayView<float>, ArrayView<float>, int> _addBias;
     private readonly Action<Index1D, ArrayView<float>, float> _scale;
     private readonly Action<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<int>, int> _gather;
+    private readonly Action<Index1D, ArrayView<float>, ArrayView<float>, int, int> _sumRows;
+    private readonly Action<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<int>, int> _embedGrad;
+    private readonly Action<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<float>, int, int> _rmsWeightGrad;
     private readonly Action<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<float>, int, float> _rmsFwd;
     private readonly Action<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<float>, int, float> _layerNormFwd;
     private readonly Action<Index1D, ArrayView<float>, ArrayView<float>> _geluFwd;
@@ -48,6 +51,9 @@ internal sealed class GpuKernels
         _addBias = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<float>, ArrayView<float>, int>(ElementwiseKernels.AddBiasRows);
         _scale = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<float>, float>(ElementwiseKernels.Scale);
         _gather = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<int>, int>(ElementwiseKernels.EmbedGather);
+        _sumRows = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<float>, ArrayView<float>, int, int>(ElementwiseKernels.SumRows);
+        _embedGrad = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<int>, int>(ElementwiseKernels.EmbeddingGradScatter);
+        _rmsWeightGrad = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<float>, int, int>(NormKernels.RmsNormWeightGrad);
         _rmsFwd = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<float>, int, float>(NormKernels.RmsNormFwd);
         _layerNormFwd = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<float>, int, float>(NormKernels.LayerNormFwd);
         _geluFwd = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<float>, ArrayView<float>>(GateKernels.GeluFwd);
@@ -117,6 +123,16 @@ internal sealed class GpuKernels
     public void AddBiasRows(DeviceTensor x, DeviceTensor bias) { if (bias.Length != x.Cols) throw new ArgumentException("bias length != cols"); _addBias(x.Length, x.View, bias.View, x.Cols); }
     public void Scale(DeviceTensor x, float s) => _scale(x.Length, x.View, s);
     public void EmbedGather(DeviceTensor x, DeviceTensor table, ArrayView<int> ids) { if (table.Cols != x.Cols || ids.Length != x.Rows) throw new ArgumentException("gather shapes"); _gather(x.Length, x.View, table.View, ids, x.Cols); }
+    public void SumRows(DeviceTensor dst, DeviceTensor src)
+    {
+        if (dst.Length != src.Cols) throw new ArgumentException($"row-sum destination holds {dst.Length}, expected {src.Cols}.");
+        _sumRows(src.Cols, dst.View, src.View, src.Rows, src.Cols);
+    }
+    public void EmbeddingGradScatter(DeviceTensor dx, DeviceTensor dTable, ArrayView<int> ids)
+    {
+        if (dTable.Cols != dx.Cols || ids.Length != dx.Rows) throw new ArgumentException("embedding gradient scatter shapes");
+        _embedGrad(dx.Length, dTable.View, dx.View, ids, dx.Cols);
+    }
 
     /// <summary>
     /// y[i,o] = Σ_k x[i,k]·wQ[o,k] for a [N, K] quantized matrix in raw bytes — the block quants
@@ -178,6 +194,13 @@ internal sealed class GpuKernels
         => DequantGather(x, table, ids, K, QuantDType.Q8_0);
     public void RmsNormFwd(DeviceTensor y, DeviceTensor rInv, DeviceTensor x, DeviceTensor w, float eps) { Same(y, x); CheckNormOperands(x, rInv, w); _rmsFwd(x.Rows, y.View, rInv.View, x.View, w.View, x.Cols, eps); }
     public void RmsNormBwd(DeviceTensor dx, DeviceTensor dy, DeviceTensor x, DeviceTensor rInv, DeviceTensor w) { Same(dx, dy); Same(dx, x); CheckNormOperands(x, rInv, w); _rmsBwd(x.Rows, dx.View, dy.View, x.View, rInv.View, w.View, x.Cols); }
+    public void RmsNormWeightGrad(DeviceTensor x, DeviceTensor dy, DeviceTensor rInv, DeviceTensor dW)
+    {
+        if (dy.Rows != x.Rows || dy.Cols != x.Cols) throw new ArgumentException($"RMSNorm weight-grad shapes: x [{x.Rows},{x.Cols}], dy [{dy.Rows},{dy.Cols}].");
+        if (rInv.Rows != x.Rows || rInv.Cols != 1) throw new ArgumentException($"RMSNorm rInv must be [{x.Rows},1], got [{rInv.Rows},{rInv.Cols}].");
+        if (dW.Length != x.Cols) throw new ArgumentException($"RMSNorm weight-gradient destination holds {dW.Length}, expected {x.Cols}.");
+        _rmsWeightGrad(x.Cols, dW.View, dy.View, x.View, rInv.View, x.Rows, x.Cols);
+    }
 
     public void LayerNormFwd(DeviceTensor y, DeviceTensor x, DeviceTensor w, DeviceTensor b, float eps)
     {

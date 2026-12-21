@@ -40,4 +40,17 @@ internal static class NormKernels
         mean /= d;
         for (int i = 0; i < d; i++) dx[b + i] = r * (dy[b + i] * w[i] - x[b + i] * r * mean);
     }
+
+    // dW[d] += sum_rows(dy[row,d] * x[row,d] * rInv[row])   (GradientMapping.RMSNorm, trainable w)
+    public static void RmsNormWeightGrad(Index1D colIndex, ArrayView<float> dW, ArrayView<float> dy, ArrayView<float> x, ArrayView<float> rInv, int rows, int d)
+    {
+        int col = colIndex;
+        float sum = 0f;
+        for (int r = 0; r < rows; r++)
+        {
+            long offset = (long)r * d + col;
+            sum += dy[offset] * x[offset] * rInv[r];
+        }
+        dW[col] += sum;
+    }
 }

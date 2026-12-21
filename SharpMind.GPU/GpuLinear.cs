@@ -26,6 +26,8 @@ internal sealed class GpuLinear : IDisposable
     private readonly QuantDType? _quant;
     private readonly DeviceBuffer? _a, _b, _dA, _dB;
     private readonly Parameter? _pA, _pB;
+    private readonly Parameter? _pW, _pBias;
+    private readonly DeviceBuffer? _dW, _dBias;
     private readonly float _scale;
     private readonly float[]? _gradScratch;
     private DeviceTensor _hs;   // s·(x·A) from the last Forward (arena memory, valid until Reset)
@@ -37,12 +39,24 @@ internal sealed class GpuLinear : IDisposable
     public int Out { get; }
     public int Rank { get; }
     public bool HasLoRA => _a is not null;
+    public bool HasTrainableWeight => _pW is not null;
 
     public GpuLinear(GpuDevice device, LinearLayer layer, Parameter? loraA, Parameter? loraB)
+        : this(device, layer, null, null, loraA, loraB)
+    {
+    }
+
+    public GpuLinear(GpuDevice device, LinearLayer layer, Parameter? weightParam, Parameter? biasParam,
+        Parameter? loraA, Parameter? loraB)
     {
         ArgumentNullException.ThrowIfNull(device);
         ArgumentNullException.ThrowIfNull(layer);
         _dev = device; In = layer.InFeatures; Out = layer.OutFeatures;
+        if (weightParam is not null && !ReferenceEquals(weightParam.Data, layer.Weight))
+            throw new ArgumentException($"{layer.Name}: trainable weight parameter does not wrap the layer's own weight.");
+        if (biasParam is not null && (layer.Bias is null || !ReferenceEquals(biasParam.Data, layer.Bias)))
+            throw new ArgumentException($"{layer.Name}: trainable bias parameter does not wrap the layer's own bias.");
+        _pW = weightParam; _pBias = biasParam;
         // Same unwind as GpuBlock/GpuBackpropEngine: the caller only takes ownership once this
         // constructor returns, so a mid-sequence failure has to free what it already allocated.
         var owned = new List<IDisposable>();
@@ -76,9 +90,21 @@ internal sealed class GpuLinear : IDisposable
             {
                 _w = DeviceBuffer.From(device, layer.Weight); owned.Add(_w);
             }
+            // Quantized-resident inference layers cannot be trained on either weight (no
+            // master float weight to create gradients for) or bias (host-routed).
+            if (_pW is not null && (layer is not TrainingLinearLayer || layer is InferenceLinearLayer))
+                throw new ArgumentException($"{layer.Name}: trainable base weights are supported only on float training linears.");
+            if (_pW is not null)
+            {
+                _dW = new DeviceBuffer(device, In, Out); owned.Add(_dW);
+            }
             // The host-routed forward bicycles the layer's own bias (InferenceLinearLayer.Forward adds
             // it); uploading a device copy would be dead weight.
-            if (_hostLayer is null && layer.Bias is { } bias) { _bias = DeviceBuffer.From(device, bias); owned.Add(_bias); }
+            if (_hostLayer is null && layer.Bias is { } bias)
+            {
+                _bias = DeviceBuffer.From(device, bias); owned.Add(_bias);
+                if (_pBias is not null) { _dBias = new DeviceBuffer(device, 1, Out); owned.Add(_dBias); }
+            }
             if (layer is TrainingLinearLayer { HasLoRA: true } t)
             {
                 if (loraA is null || loraB is null || !ReferenceEquals(loraA.Data, t.LoRAA) || !ReferenceEquals(loraB.Data, t.LoRAB))
@@ -116,8 +142,45 @@ internal sealed class GpuLinear : IDisposable
         _a.Tensor.Upload(_pA!.Data.Data); _b!.Tensor.Upload(_pB!.Data.Data);
     }
 
+    /// <summary>Host base weight/bias (what the optimizer updated) -> device. Call at the start of a step.</summary>
+    public void SyncWeightsToDevice()
+    {
+        if (_pW is not null) _w!.Tensor.Upload(_pW.Data.Data);
+        if (_pBias is not null) _bias!.Tensor.Upload(_pBias.Data.Data);
+    }
+
     /// <summary>Zeroes the device grads. Once per optimizer step, before the step's first Backward.</summary>
     public void ZeroLoRAGrads() { _dA?.Tensor.Zero(); _dB?.Tensor.Zero(); }
+
+    /// <summary>Zeroes the device base-weight/bias grads for a fresh micro-batch.</summary>
+    public void ZeroWeightGrads() { _dW?.Tensor.Zero(); _dBias?.Tensor.Zero(); }
+
+    /// <summary>Device base-weight/bias grads -> Parameter.Grad, adding (micro-batches accumulate on the host too).</summary>
+    public void AccumulateWeightGradsToHost()
+    {
+        if (_dW is not null)
+        {
+            int count = _dW.Tensor.Length;
+            var scratch = ArrayPool<float>.Shared.Rent(count);
+            try
+            {
+                _dW.Tensor.Download(scratch.AsSpan(0, count));
+                _pW!.AccumulateGrad(scratch.AsSpan(0, count));
+            }
+            finally { ArrayPool<float>.Shared.Return(scratch); }
+        }
+        if (_dBias is not null)
+        {
+            int count = _dBias.Tensor.Length;
+            var scratch = ArrayPool<float>.Shared.Rent(count);
+            try
+            {
+                _dBias.Tensor.Download(scratch.AsSpan(0, count));
+                _pBias!.AccumulateGrad(scratch.AsSpan(0, count));
+            }
+            finally { ArrayPool<float>.Shared.Return(scratch); }
+        }
+    }
 
     /// <summary>Device dA, dB → Parameter.Grad, adding (so micro-batches accumulate on the host too).</summary>
     public void AccumulateLoRAGradsToHost()
@@ -190,7 +253,13 @@ internal sealed class GpuLinear : IDisposable
             throw new InvalidOperationException($"Backward needs the matching Forward's hs [{m},{Rank}], got [{_hs.Rows},{_hs.Cols}]. Forward first, and do not reset the arena in between.");
         GpuKernels.NoOverlap(dx, dy, "dx", "dy");
         GpuKernels.NoOverlap(dx, x, "dx", "x");
-        _dev.Gemm(dx, dy, _w.Tensor, m, In, Out, saI: Out, saK: 1, sbK: 1, sbJ: Out, beta: betaDx);   // dx = dy·Wᵀ   B[k=o, j=t] = W[t·Out + o]
+        if (_dW is not null)
+        {
+            if (_pW is null) throw new InvalidOperationException("Weight-gradient buffer exists without a weight parameter.");
+            _dev.Gemm(_dW.Tensor, x, dy, In, Out, m, saI: 1, saK: In, sbK: Out, sbJ: 1, beta: 1f); // dW += x^T * dy
+        }
+        if (_dBias is not null) _dev.Kernels.SumRows(_dBias.Tensor, dy);                          // db += sum_rows(dy)
+        _dev.Gemm(dx, dy, _w.Tensor, m, In, Out, saI: Out, saK: 1, sbK: 1, sbJ: Out, beta: betaDx);
         if (_a is null) return;
         var dH = arena.Rent(m, Rank);
         _dev.Gemm(dH, dy, _b!.Tensor, m, Rank, Out, saI: Out, saK: 1, sbK: 1, sbJ: Out);              // dH = dy·Bᵀ   B[k=o, j=r] = B[r·Out + o]
@@ -206,5 +275,5 @@ internal sealed class GpuLinear : IDisposable
             throw new ArgumentException($"{name} must be [{rows},{cols}], got [{t.Rows},{t.Cols}].");
     }
 
-    public void Dispose() { _w?.Dispose(); _rawW?.Dispose(); _bias?.Dispose(); _a?.Dispose(); _b?.Dispose(); _dA?.Dispose(); _dB?.Dispose(); }
+    public void Dispose() { _w?.Dispose(); _rawW?.Dispose(); _bias?.Dispose(); _a?.Dispose(); _b?.Dispose(); _dA?.Dispose(); _dB?.Dispose(); _dW?.Dispose(); _dBias?.Dispose(); }
 }
