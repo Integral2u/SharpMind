@@ -614,7 +614,7 @@ Expect the training API surface (config records, trainer entry points) to change
 
 ### GPU acceleration (inference and training)
 
-`SharpMind.GPU` is an optional ILGPU accelerator for inference and LoRA fine-tuning. It is loaded as a plugin (dropped in the CUI's `Plugins/ilgpu/` folder, discovered at runtime via `AcceleratorLoader`), so the CPU-only main line never references it at compile time. CUDA hardware uses cuBLAS; when cuBLAS is unavailable the engine falls back to the tiled ILGPU GEMM, and OpenCL devices are supported through the same ILGPU path.
+`SharpMind.GPU` is an optional ILGPU accelerator for inference and training (from-scratch pretraining and LoRA fine-tuning). It is loaded as a plugin (dropped in the CUI's `Plugins/ilgpu/` folder, discovered at runtime via `AcceleratorLoader`), so the CPU-only main line never references it at compile time. CUDA hardware uses cuBLAS; when cuBLAS is unavailable the engine falls back to the tiled ILGPU GEMM, and OpenCL devices are supported through the same ILGPU path.
 
 #### Inference
 
@@ -630,7 +630,7 @@ GPU is not automatically faster. On the 4-core Ryzen 3 2200U APU, the CPU is 16-
 
 `GpuBackpropEngine` is the training counterpart. Weights and activations stay device-resident for the whole training step (a bump-allocated arena, reset once per step). A training job (`.smmt`) opts in with an `Accelerator: ilgpu` setting (the pre-1.0.5 name `cuda` still resolves as a legacy alias); if the named plugin isn't found the run fails with an explicit error, and if a suitable device isn't available the CUI asks the user how to proceed (CPU or another plugin that can) rather than silently falling back.
 
-Current scope (`GpuBackpropEngine`, "M1"): RMSNorm-only models with RoPE or no positional encoding, a gated FFN, and LoRA adapters of rank ≥ 2 as the only trainable parameters — LayerNorm, MoE, dense (ungated) FFN, and quantization-aware training all fall back to the CPU engine (`BackpropEngine`), which supports the full training surface. Measured on a GTX 1060 with cuBLAS 12.8 at SmolLM2-135M scale, LoRA rank 8, sequence length 256: roughly 1,150 tok/s at batch 2.
+Current scope (`GpuBackpropEngine`): RMSNorm-only models with RoPE or no positional encoding and a gated FFN. From-scratch pretraining and LoRA fine-tuning both train every parameter the job lists (embedding/head, block weights and biases, norms) with the same optimizer path as the CPU; LoRA adapters of rank >= 2 remain supported. LayerNorm, MoE, dense (ungated) FFN, and quantization-aware training fall back to the CPU engine (`BackpropEngine`), which supports the full training surface. Measured on a GTX 1060 with cuBLAS 12.8 at SmolLM2-135M scale, LoRA rank 8, sequence length 256: roughly 1,150 tok/s at batch 2.
 
 Special Thanks to [MBrekhof](https://github.com/MBrekhof) efforts.
 ### Training sample with actual data

@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Full from-scratch pretraining in the GPU engine (#92)** - `GpuBackpropEngine`
+  now trains every parameter of a dense RMSNorm + RoPE/NoPE + gated-FFN model,
+  not just LoRA adapters: base weight/bias gradients on `GpuLinear`, trainable
+  RMSNorm weights and gradients (blocks and final norm), tied embedding/head
+  weight gradients and embedding scatter-add, with new `SumRows`,
+  `EmbeddingGradScatter` and `RmsNormWeightGrad` kernels. The plugin's
+  LoRA-only validation gate is removed. Full-model forward/backward parity
+  against the CPU engine is covered for both SwiGLU and GeGLU, and all 250 GPU
+  tests pass on the OpenCL test device. Also fixed the tiled GEMM's stream
+  handoff on OpenCL/AMD gfx902 (a following kernel writing a separate buffer
+  could read stale GEMM output; the tiled path now finishes the stream around
+  the launch, cuBLAS stays asynchronous).
+
 ### Fixed
 
 - **BPE trainer scaling and duplicate-merge handling (#91)** - `BpeTrainer`
