@@ -28,6 +28,8 @@ public sealed class GpuBackpropEngine : ITrainingEngine
     private readonly int _batch, _seq;
     private readonly GpuBlock[] _blocks;
     private readonly DeviceBuffer _embedding, _finalNormW;
+    private readonly Parameter? _pEmbedding, _pFinalNorm;
+    private readonly DeviceBuffer? _dEmbedding, _dFinalNorm;
     private readonly DeviceBuffer? _cos, _sin;
     private readonly int _ropeDim;
     private readonly DeviceArena _arena;
@@ -96,7 +98,17 @@ public sealed class GpuBackpropEngine : ITrainingEngine
             _blocks = new GpuBlock[_cfg.NumLayers];
             for (int l = 0; l < _cfg.NumLayers; l++) { _blocks[l] = new GpuBlock(device, model.GetBlock(l)!, Param); owned.Add(_blocks[l]); }
             _embedding = DeviceBuffer.From(device, model.EmbeddingWeight); owned.Add(_embedding);
+            _pEmbedding = Param(model.EmbeddingWeight);
+            if (_pEmbedding is not null)
+            {
+                _dEmbedding = new DeviceBuffer(device, _cfg.VocabSize, _cfg.HiddenDim); owned.Add(_dEmbedding);
+            }
             _finalNormW = DeviceBuffer.From(device, model.FinalNorm.NormWeight); owned.Add(_finalNormW);
+            _pFinalNorm = Param(model.FinalNorm.NormWeight);
+            if (_pFinalNorm is not null)
+            {
+                _dFinalNorm = new DeviceBuffer(device, 1, _cfg.HiddenDim); owned.Add(_dFinalNorm);
+            }
             if (model.GetBlock(0)!.Attention.PositionalEncoder is RoPE rope)
             {
                 _rope = true; _neox = rope.NeoxStyle; _ropeDim = rope.RopeDim;
@@ -158,30 +170,44 @@ public sealed class GpuBackpropEngine : ITrainingEngine
         if (model.QuantAwareTrainingTarget is not null and not Core.Quantization.QuantDType.F32) throw new NotSupportedException(Why("quantization-aware training"));
         if (config.Gate == GateKind.None) throw new NotSupportedException(Why("dense (ungated) FFN"));
         if (c.NumLayers <= 0 || model.GetBlock(0) is null) throw new NotSupportedException(Why("a model without blocks"));
+        if (model.HasLmHead) throw new NotSupportedException(Why("an untied LM head (training models are weight-tied)"));
+        if (model.FinalNorm.NormBias is not null) throw new NotSupportedException(Why("a final-norm bias"));
+        if (model.EmbeddingWeight.Shape.Rows != c.VocabSize || model.EmbeddingWeight.Shape.Cols != c.HiddenDim)
+            throw new NotSupportedException(Why("an embedding table whose shape differs from [VocabSize, HiddenDim]"));
 
-        var lora = new HashSet<Tensor<float>>(ReferenceEqualityComparer.Instance);
+        var supported = new HashSet<Tensor<float>>(ReferenceEqualityComparer.Instance);
+        supported.Add(model.EmbeddingWeight);
+        supported.Add(model.FinalNorm.NormWeight);
         var adapters = new List<(string Name, Tensor<float> A, Tensor<float> B)>();
         for (int l = 0; l < c.NumLayers; l++)
         {
             var b = model.GetBlock(l) ?? throw new NotSupportedException(Why($"a model missing block {l}"));
             if (b.PostAttnNorm is not null || b.PostFfnNorm is not null) throw new NotSupportedException(Why("Gemma post-attention/post-FFN norms"));
             if (b.Norm1 is not RmsNormLayer || b.Norm2 is not RmsNormLayer) throw new NotSupportedException(Why($"a {b.Norm1.GetType().Name} block norm — LayerNorm, only RMSNorm"));
+            if (b.Norm1.NormBias is not null || b.Norm2.NormBias is not null) throw new NotSupportedException(Why("a block-norm bias"));
+            if (b.Attention.QNorm is not null || b.Attention.KNorm is not null) throw new NotSupportedException(Why("Q/K attention norms"));
+            if (b.Attention.PositionalEncoder is not (RoPE or NoPE)) throw new NotSupportedException(Why($"positional encoding {b.Attention.PositionalEncoder.GetType().Name}"));
+            supported.Add(b.Norm1.NormWeight);
+            supported.Add(b.Norm2.NormWeight);
             if (b.Ffn is not GatedFfnLayer) throw new NotSupportedException(Why($"FFN kind {b.Ffn.GetType().Name}"));
             foreach (var lin in AllLinears(b))
             {
                 if (lin is not TrainingLinearLayer t)
                     throw new NotSupportedException(Why($"linear layer kind {lin.GetType().Name} (build the model with ModelFactory.CreateTrainingTransformer)"));
+                supported.Add(lin.Weight);
+                if (lin.Bias is not null) supported.Add(lin.Bias);
                 if (!t.HasLoRA) continue;
                 // GpuLinear rejects rank 1 (five of its eight GEMMs collapse to an ambiguous (1,1)
                 // stride pair) — catch it here, before a single byte is allocated on the device.
                 if (t.LoRARank < 2)
                     throw new NotSupportedException(Why($"LoRA rank {t.LoRARank} on '{lin.Name}' (the GPU adapter GEMMs need rank >= 2)"));
-                lora.Add(t.LoRAA!); lora.Add(t.LoRAB!);
+                supported.Add(t.LoRAA!); supported.Add(t.LoRAB!);
                 adapters.Add((lin.Name, t.LoRAA!, t.LoRAB!));
             }
         }
         foreach (var p in parameters)
-            if (!lora.Contains(p.Data)) throw new NotSupportedException(Why($"training '{p.Name}' (only LoRA adapters are trainable in M1)"));
+            if (!supported.Contains(p.Data))
+                throw new NotSupportedException(Why($"training '{p.Name}' (not a supported model weight, bias, norm or adapter)"));
         // Every adapter needs its Parameter: GpuBlock would otherwise hand GpuLinear a null A/B
         // and get an ArgumentException about GEMM strides from inside the constructor.
         var given = new HashSet<Tensor<float>>(parameters.Select(p => p.Data), ReferenceEqualityComparer.Instance);
@@ -317,16 +343,21 @@ public sealed class GpuBackpropEngine : ITrainingEngine
 
         _arena.Reset();
         _prof.BeginStep();
-        // The optimizer moved A and B on the host since the last step; the device grads are
-        // this step's alone (the host Parameter.Grad is what accumulates across micro-batches).
-        foreach (var b in _blocks) foreach (var l in b.Linears()) { l.SyncLoRAToDevice(); l.ZeroLoRAGrads(); }
-        _prof.Mark("step/lora-upload");
+        // Upload host weights changed by the optimizer since the last step, then clear the
+        // per-microbatch device accumulators. Micro-batches accumulate into Parameter.Grad on
+        // the host; the device grads hold only this pass.
+        if (_pEmbedding is not null) _embedding.Tensor.Upload(_pEmbedding.Data.Data);
+        if (_pFinalNorm is not null) _finalNormW.Tensor.Upload(_pFinalNorm.Data.Data);
+        _dEmbedding?.Tensor.Zero();
+        _dFinalNorm?.Tensor.Zero();
+        foreach (var b in _blocks) { b.SyncWeightsToDevice(); b.SyncLoRAToDevice(); b.ZeroWeightGrads(); b.ZeroLoRAGrads(); }
+        _prof.Mark("step/weight-upload");
         batch.TokenIds.Data.CopyTo(_hostIds); batch.Labels.Data.CopyTo(_hostLabels);
         using var ids = _dev.UploadInts(_hostIds);
         using var labels = _dev.UploadInts(_hostLabels);
         _prof.Mark("step/ids-upload");
 
-        var logits = Forward(ids, out _, out var finalRInv, out var finalIn);
+        var logits = Forward(ids, out var finalNormed, out var finalRInv, out var finalIn);
 
         // Loss + dLogits, in place: logits becomes (softmax − u)/N.
         var rowLoss = _arena.Rent(m, 1);
@@ -334,9 +365,19 @@ public sealed class GpuBackpropEngine : ITrainingEngine
         _prof.Mark("loss/ce+dlogits");
 
         // Head (frozen, weight-tied): dN = dLogits · E, then the final norm.
+        if (_dEmbedding is not null)
+        {
+            _dev.Gemm(_dEmbedding.Tensor, logits, finalNormed, V, H, m, saI: 1, saK: V, sbK: H, sbJ: 1, beta: 1f);
+            _prof.Mark("bwd/lm-head-dw");
+        }
         var dN = _arena.Rent(m, H);
         _dev.Gemm(dN, logits, _embedding.Tensor, m, H, V, saI: V, saK: 1, sbK: H, sbJ: 1);
         _prof.Mark("bwd/lm-head");
+        if (_dFinalNorm is not null)
+        {
+            k.RmsNormWeightGrad(finalIn, dN, finalRInv, _dFinalNorm.Tensor);
+            _prof.Mark("bwd/final-norm-dw");
+        }
         var dX = _arena.Rent(m, H);
         k.RmsNormBwd(dX, dN, finalIn, finalRInv, _finalNormW.Tensor);
         _prof.Mark("bwd/final-norm");
@@ -354,6 +395,11 @@ public sealed class GpuBackpropEngine : ITrainingEngine
             _prof.Mark("bwd/ffn-gated");
             // RmsNormBwd wants the norm's INPUT: X1 is x after the attention residual, which is
             // exactly what norm2 read in the forward. Its output (Norm2Out) would be wrong.
+            if (blk.DNorm2 is not null)
+            {
+                k.RmsNormWeightGrad(blk.X1, dN2, blk.RInv2, blk.DNorm2.Tensor);
+                _prof.Mark("bwd/norm-dw");
+            }
             var dN2in = _arena.Rent(m, H); k.RmsNormBwd(dN2in, dN2, blk.X1, blk.RInv2, blk.Norm2W.Tensor);
             _prof.Mark("bwd/norm");
             k.AddInPlace(dX, dN2in);
@@ -384,17 +430,47 @@ public sealed class GpuBackpropEngine : ITrainingEngine
             blk.Wk.Backward(dN1, dK, blk.Norm1Out, _arena, betaDx: 1f);      // accumulates
             blk.Wv.Backward(dN1, dV, blk.Norm1Out, _arena, betaDx: 1f);
             _prof.Mark("bwd/qkv");
+            if (blk.DNorm1 is not null)
+            {
+                k.RmsNormWeightGrad(blk.X, dN1, blk.RInv1, blk.DNorm1.Tensor);
+                _prof.Mark("bwd/norm-dw");
+            }
             var dN1in = _arena.Rent(m, H); k.RmsNormBwd(dN1in, dN1, blk.X, blk.RInv1, blk.Norm1W.Tensor);
             _prof.Mark("bwd/norm");
             k.AddInPlace(dX, dN1in);
             _prof.Mark("bwd/resid-add");
         }
 
+        // Embedding scatter-add (token ids have no upstream gradient, only the table rows do).
+        // Gemma scales the embedding output by sqrt(H) in the forward, so scale its gradient here
+        // before scattering, matching BackpropEngine.
+        if (_dEmbedding is not null)
+        {
+            if (_gemmaScale) k.Scale(dX, MathF.Sqrt(H));
+            k.EmbeddingGradScatter(dX, _dEmbedding.Tensor, ids.View);
+            _prof.Mark("bwd/embedding");
+        }
+
         _dev.Synchronize();
-        foreach (var b in _blocks) foreach (var lin in b.Linears()) lin.AccumulateLoRAGradsToHost();
+        foreach (var b in _blocks) { b.AccumulateWeightGradsToHost(); b.AccumulateLoRAGradsToHost(); }
+        AccumulateBufferGrad(_pEmbedding, _dEmbedding);
+        AccumulateBufferGrad(_pFinalNorm, _dFinalNorm);
         _prof.Mark("step/grad-download");
         _prof.EndStep();
         return loss;
+    }
+
+    private static void AccumulateBufferGrad(Parameter? parameter, DeviceBuffer? deviceGrad)
+    {
+        if (parameter is null || deviceGrad is null) return;
+        int count = deviceGrad.Tensor.Length;
+        var scratch = System.Buffers.ArrayPool<float>.Shared.Rent(count);
+        try
+        {
+            deviceGrad.Tensor.Download(scratch.AsSpan(0, count));
+            parameter.AccumulateGrad(scratch.AsSpan(0, count));
+        }
+        finally { System.Buffers.ArrayPool<float>.Shared.Return(scratch); }
     }
 
     public void Dispose()
@@ -403,5 +479,6 @@ public sealed class GpuBackpropEngine : ITrainingEngine
         _disposed = true;
         foreach (var b in _blocks) b.Dispose();
         _embedding.Dispose(); _finalNormW.Dispose(); _cos?.Dispose(); _sin?.Dispose(); _arena.Dispose();
+        _dEmbedding?.Dispose(); _dFinalNorm?.Dispose();
     }
 }

@@ -247,7 +247,15 @@ public sealed class GpuDevice : IDisposable
         }
         else
         {
+            // Observed on the OpenCL backend (AMD gfx902): after the tiled kernel, a following
+            // kernel/GEMM that reads C can still see C's previous contents when it writes a
+            // different device buffer, even though both were queued on the same in-order stream
+            // (a host sleep does not help, a sync or any intervening kernel does). Finish the
+            // stream around the tiled launch so every consumer observes the GEMM's stores. The
+            // cuBLAS path above stays asynchronous: CUDA stream ordering is reliable.
+            Synchronize();
             _tiled(GemmKernels.Config(m, n, _gemmTile), c.View, a.View, b.View, m, n, k, saI, saK, sbK, sbJ, beta, ldc, _gemmTile);
+            Synchronize();
         }
     }
 

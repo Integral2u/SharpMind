@@ -606,15 +606,16 @@ This half of SharpMind is functional today but earlier in its lifecycle than inf
 - **Autograd** (`SharpMind.Training/Autograd`) — a from-scratch gradient engine (`ForwardContext`, `BlockContext`, `Gradients`) underpinning the training loop.
 - **Optimizers & schedulers** — including AdamW, gradient norm, and LR scheduling, each also dispatched through the JigSaw mapping system so training kernels get the same hardware-tier treatment as inference kernels.
 - **LoRA** (`SharpMind.Training/LoRA`) — low-rank adapters over attention and FFN layers for parameter-efficient fine-tuning.
-- **`ModelSizer`** — given a data source, samples it, trains a throwaway tokenizer, and grid-searches architecture hyperparameters under a `SizingBudget`/`SizingConstraints` to recommend a model configuration that fits a target parameter budget — a small AutoML step for "how big a model should I even train on this data."
-- **Synthetic data** (`SharpMind.Data/Sources/PseudoLanguage`) — a generated toy-language pipeline (morphemes, vocabulary, configurable complexity) for exercising the tokenizer/training pipeline without needing a real corpus.
+- **`ModelSizer`** - given a data source, samples it, trains a throwaway tokenizer, and grid-searches architecture hyperparameters under a `SizingBudget`/`SizingConstraints` to recommend a model configuration that fits a target parameter budget - a small AutoML step for "how big a model should I even train on this data."
+- **`BpeTrainer`** - incremental pair counts, an inverted pair-to-words index and a lazy priority queue keep tokenizer training practical: the 54 MB Razor pilot corpus reaches a 16,384-token vocabulary in about 42 s on the Ryzen 3 2200U reference laptop (previously >30 min timeout), with duplicate merges reusing existing tokens instead of burning target slots.
+- **Synthetic data** (`SharpMind.Data/Sources/PseudoLanguage`) - a generated toy-language pipeline (morphemes, vocabulary, configurable complexity) for exercising the tokenizer/training pipeline without needing a real corpus.
 - **Data sources** — CSV, JSONL, plain text, HuggingFace `datasets-server` streaming (dependency-free, via `HttpClient` + `System.Text.Json`), and a composable cleaning `Pipeline` with branch/merge nodes.
 
 Expect the training API surface (config records, trainer entry points) to change as this matures.
 
 ### GPU acceleration (inference and training)
 
-`SharpMind.GPU` is an optional ILGPU accelerator for inference and LoRA fine-tuning. It is loaded as a plugin (dropped in the CUI's `Plugins/ilgpu/` folder, discovered at runtime via `AcceleratorLoader`), so the CPU-only main line never references it at compile time. CUDA hardware uses cuBLAS; when cuBLAS is unavailable the engine falls back to the tiled ILGPU GEMM, and OpenCL devices are supported through the same ILGPU path.
+`SharpMind.GPU` is an optional ILGPU accelerator for inference and training (from-scratch pretraining and LoRA fine-tuning). It is loaded as a plugin (dropped in the CUI's `Plugins/ilgpu/` folder, discovered at runtime via `AcceleratorLoader`), so the CPU-only main line never references it at compile time. CUDA hardware uses cuBLAS; when cuBLAS is unavailable the engine falls back to the tiled ILGPU GEMM, and OpenCL devices are supported through the same ILGPU path.
 
 #### Inference
 
@@ -630,7 +631,7 @@ GPU is not automatically faster. On the 4-core Ryzen 3 2200U APU, the CPU is 16-
 
 `GpuBackpropEngine` is the training counterpart. Weights and activations stay device-resident for the whole training step (a bump-allocated arena, reset once per step). A training job (`.smmt`) opts in with an `Accelerator: ilgpu` setting (the pre-1.0.5 name `cuda` still resolves as a legacy alias); if the named plugin isn't found the run fails with an explicit error, and if a suitable device isn't available the CUI asks the user how to proceed (CPU or another plugin that can) rather than silently falling back.
 
-Current scope (`GpuBackpropEngine`, "M1"): RMSNorm-only models with RoPE or no positional encoding, a gated FFN, and LoRA adapters of rank ≥ 2 as the only trainable parameters — LayerNorm, MoE, dense (ungated) FFN, and quantization-aware training all fall back to the CPU engine (`BackpropEngine`), which supports the full training surface. Measured on a GTX 1060 with cuBLAS 12.8 at SmolLM2-135M scale, LoRA rank 8, sequence length 256: roughly 1,150 tok/s at batch 2.
+Current scope (`GpuBackpropEngine`): RMSNorm-only models with RoPE or no positional encoding and a gated FFN. From-scratch pretraining and LoRA fine-tuning both train every parameter the job lists (embedding/head, block weights and biases, norms) with the same optimizer path as the CPU; LoRA adapters of rank >= 2 remain supported. LayerNorm, MoE, dense (ungated) FFN, and quantization-aware training fall back to the CPU engine (`BackpropEngine`), which supports the full training surface. Measured on a GTX 1060 with cuBLAS 12.8 at SmolLM2-135M scale, LoRA rank 8, sequence length 256: roughly 1,150 tok/s at batch 2.
 
 Special Thanks to [MBrekhof](https://github.com/MBrekhof) efforts.
 ### Training sample with actual data

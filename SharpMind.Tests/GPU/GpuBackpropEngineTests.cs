@@ -229,6 +229,111 @@ public sealed class GpuBackpropEngineTests
         Assert.Throws<ArgumentException>(() => { gpu.ForwardLogitsForTest(reshaped); });
     }
 
+    /// <summary>Full-model pretraining parity: every parameter gradient matches the CPU engine.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ForwardBackward_FullModelGradsMatchCpuEngine(bool geglu)
+    {
+        var sc = Preset(geglu);
+        var model = Build(Cfg, sc);
+        using var _m = model;
+        var ps = model.Parameters().ToList();
+        var (ids, labels) = Batch();
+        using var _i = ids; using var _l = labels;
+        using var batch = new TrainingBatch(ids, labels, Tensor<float>.Zeros(B, S), B * S);
+
+        using var cpu = new CpuTrainingEngine(model, GradientMappingFactory.Create(sc), ps, sc, new CrossEntropyLoss(labelSmoothing: 0.1f));
+        float wantLoss = cpu.ForwardBackward(batch);
+        var wantGrads = ps.Select(p => p.Grad.Data.ToArray()).ToList();
+        foreach (var p in ps) p.ZeroGrad();
+
+        using var gpu = new GpuBackpropEngine(GpuTestDevice.Device, model, ps, sc, B, S, labelSmoothing: 0.1f);
+        float gotLoss = gpu.ForwardBackward(batch);
+
+        Assert.Equal(wantLoss, gotLoss, 4);
+        for (int i = 0; i < ps.Count; i++)
+        {
+            var want = wantGrads[i]; var got = ps[i].Grad.Data.ToArray();
+            double maxRef = 1e-12, maxErr = 0; int worst = 0;
+            for (int j = 0; j < want.Length; j++)
+            {
+                maxRef = Math.Max(maxRef, Math.Abs(want[j]));
+                double e = Math.Abs(want[j] - got[j]);
+                if (e > maxErr) { maxErr = e; worst = j; }
+            }
+            if (maxErr / maxRef >= 1e-4)
+                Assert.Fail($"idx {i} {ps[i].Name}: max rel err {maxErr / maxRef:e2}; worst[{worst}] want={want[worst]:G9} got={got[worst]:G9}; want0={want[0]:G9} got0={got[0]:G9}");
+        }
+        foreach (var p in ps) p.Dispose();
+    }
+
+    [Fact]
+    public void RmsNormWeightGradKernel_MatchesCpuFormula()
+    {
+        const int rows = 3, d = 4;
+        float[] x = [0.5f, -1.0f, 2.0f, 0.25f, 1.5f, 0.5f, -0.5f, 2.0f, -1.0f, 0.75f, 0.25f, -1.5f];
+        float[] dy = [1.0f, 2.0f, -1.0f, 0.5f, -2.0f, 1.0f, 3.0f, 0.25f, 0.5f, -1.5f, 2.0f, 1.0f];
+        float[] rInv = [0.8f, 1.2f, 0.5f];
+        float[] want = new float[d];
+        for (int r = 0; r < rows; r++)
+            for (int c = 0; c < d; c++)
+                want[c] += dy[r * d + c] * x[r * d + c] * rInv[r];
+
+        var dev = GpuTestDevice.Device;
+        using var arena = new DeviceArena(dev, 1 << 10);
+        var tx = arena.Rent(rows, d); tx.Upload(x);
+        var tdy = arena.Rent(rows, d); tdy.Upload(dy);
+        var tr = arena.Rent(rows, 1); tr.Upload(rInv);
+        var tdw = arena.Rent(1, d); tdw.Zero();
+        dev.Kernels.RmsNormWeightGrad(tx, tdy, tr, tdw);
+        dev.Synchronize();
+        GpuTestDevice.AssertClose(want, tdw.ToArray(), 1e-5, "dW");
+    }
+
+    /// <summary>
+    /// Guard for the OpenCL tiled-GEMM serialization in GpuDevice.Gemm: a kernel enqueued right
+    /// after a GEMM that reads the GEMM's output and writes a separate device buffer must see the
+    /// fresh values (observed stale on AMD gfx902 without the stream finish).
+    /// </summary>
+    [Fact]
+    public void Gemm_OutputVisibleToFollowingKernelWritingSeparateBuffer()
+    {
+        int rows = B * S, d = Cfg.HiddenDim;
+        var rng = new Random(17);
+        float[] x = Enumerable.Range(0, rows * d).Select(_ => (float)(rng.NextDouble() * 2 - 1)).ToArray();
+        float[] w = Enumerable.Range(0, d * d).Select(_ => (float)(rng.NextDouble() * 2 - 1) * 0.2f).ToArray();
+        float[] rInv = Enumerable.Range(0, rows).Select(_ => 0.5f + (float)rng.NextDouble()).ToArray();
+        var dy = new float[rows * d];
+        for (int i = 0; i < rows; i++)
+            for (int j = 0; j < d; j++)
+            {
+                float s = 0;
+                for (int t = 0; t < d; t++) s += x[i * d + t] * w[t * d + j];
+                dy[i * d + j] = s;
+            }
+        var want = new float[d];
+        for (int i = 0; i < rows; i++)
+            for (int j = 0; j < d; j++)
+                want[j] += dy[i * d + j] * x[i * d + j] * rInv[i];
+
+        var dev = GpuTestDevice.Device;
+        using var arena = new DeviceArena(dev, 1 << 20);
+        using var outBuf = new DeviceBuffer(dev, 1, d);
+        var tx = arena.Rent(rows, d); tx.Upload(x);
+        var tw = arena.Rent(d, d); tw.Upload(w);
+        var tr = arena.Rent(rows, 1); tr.Upload(rInv);
+        var tdy = arena.Rent(rows, d);
+        tdy.Zero();
+        outBuf.Tensor.Zero();
+        dev.Synchronize();
+
+        dev.Gemm(tdy, tx, tw, rows, d, d, saI: d, saK: 1, sbK: d, sbJ: 1);
+        dev.Kernels.RmsNormWeightGrad(tx, tdy, tr, outBuf.Tensor);
+        dev.Synchronize();
+        GpuTestDevice.AssertClose(want, outBuf.Tensor.ToArray(), 1e-4, "dW");
+    }
+
     /// <summary>Everything M1 does not implement must name itself and point at the CPU engine.</summary>
     [Fact]
     public void ValidateSupported_RejectsWhatM1DoesNotImplement()
@@ -236,11 +341,21 @@ public sealed class GpuBackpropEngineTests
         var sc = Preset(false);
         var (model, lora, ps, _) = Fixture();
         using var _m = model; using var _l = lora;
-        GpuBackpropEngine.ValidateSupported(model, ps, sc);   // the fixture itself is supported
+        GpuBackpropEngine.ValidateSupported(model, ps, sc);   // the LoRA fixture itself is supported
 
-        var all = model.Parameters().ToList();
-        Reject(() => GpuBackpropEngine.ValidateSupported(model, all, sc), "only LoRA");
+        // A plain training model with no adapters can train every parameter (base weights,
+        // biases, norms and the tied embedding/head).
+        var plain = Build(Cfg, sc);
+        using var _plain = plain;
+        var all = plain.Parameters().ToList();
+        GpuBackpropEngine.ValidateSupported(plain, all, sc);
         foreach (var p in all) p.Dispose();
+
+        // A parameter that wraps none of the model's supported tensors is rejected.
+        using var foreignTensor = Tensor<float>.Ones(Cfg.HiddenDim);
+        using var foreign = new Parameter("foreign.weight", foreignTensor);
+        Reject(() => GpuBackpropEngine.ValidateSupported(plain, [foreign], sc), "not a supported");
+
         // One layer's A/B passed, the other five layers' adapters left without Parameters.
         Reject(() => GpuBackpropEngine.ValidateSupported(model, ps.Take(2).ToList(), sc), "not passed in");
 

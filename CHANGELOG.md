@@ -6,6 +6,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.1.5.0] - 2026-12-23
+
+### Added
+
+- **Full from-scratch pretraining in the GPU engine (#92)** - `GpuBackpropEngine`
+  now trains every parameter of a dense RMSNorm + RoPE/NoPE + gated-FFN model,
+  not just LoRA adapters: base weight/bias gradients on `GpuLinear`, trainable
+  RMSNorm weights and gradients (blocks and final norm), tied embedding/head
+  weight gradients and embedding scatter-add, with new `SumRows`,
+  `EmbeddingGradScatter` and `RmsNormWeightGrad` kernels. The plugin's
+  LoRA-only validation gate is removed. Full-model forward/backward parity
+  against the CPU engine is covered for both SwiGLU and GeGLU, and all 250 GPU
+  tests pass on the OpenCL test device. Also fixed the tiled GEMM's stream
+  handoff on OpenCL/AMD gfx902 (a following kernel writing a separate buffer
+  could read stale GEMM output; the tiled path now finishes the stream around
+  the launch, cuBLAS stays asynchronous).
+
+### Fixed
+
+- **BPE trainer scaling and duplicate-merge handling (#91)** - `BpeTrainer`
+  keeps incremental pair counts, an inverted pair-to-words index and a lazy
+  priority queue instead of rescanning every unique word on every merge, and
+  applies only the touched words; `AnalyseAsync` shares the same engine.
+  `RunBpe` now loops on actual `vocab.Size` and resolves a pair whose merged
+  token already exists without adding a duplicate token or burning a target
+  slot (matching `GrowAsync`). The Razor pilot corpus (54 MB, 22,955 docs)
+  trains to the 16,384-token vocabulary in 42.3 s on the Ryzen 3 2200U laptop
+  (previously timed out at >30 min), and parity with a brute-force reference is
+  covered on small corpora.
+
 ## [1.1.4.0] - 2026-12-19
 
 ### Added
@@ -1314,7 +1344,8 @@ Initial release of SharpMind.
 - **Documentation and getting-started guides** — quick-start, compatibility matrix, and deep dives.
 - **JigSaw kernel dispatch** — pluggable hardware-specific kernel variants selected at runtime without `if`/`switch` ladders.
 
-[Unreleased]: https://github.com/Integral2u/SharpMind/compare/v1.1.4.0...HEAD
+[Unreleased]: https://github.com/Integral2u/SharpMind/compare/v1.1.5.0...HEAD
+[1.1.5.0]: https://github.com/Integral2u/SharpMind/compare/v1.1.4.0...v1.1.5.0
 [1.1.4.0]: https://github.com/Integral2u/SharpMind/compare/v1.1.3.0...v1.1.4.0
 [1.1.3.0]: https://github.com/Integral2u/SharpMind/compare/v1.1.2.0...v1.1.3.0
 [1.0.9.0]: https://github.com/Integral2u/SharpMind/releases/tag/v1.0.9.0

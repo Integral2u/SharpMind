@@ -16,6 +16,10 @@ internal sealed class GpuBlock : IDisposable
     public readonly DeviceBuffer Norm1W, Norm2W;
     public readonly DeviceBuffer? Norm1B, Norm2B;
 
+    /// <summary>Trainable norm-weight gradients on device (null when the norm weight is not in the optimizer's parameter list).</summary>
+    public readonly DeviceBuffer? DNorm1, DNorm2;
+    private readonly Parameter? _pNorm1, _pNorm2;
+
     public readonly GpuLinear Wq, Wk, Wv, Wo;
 
     /// <summary>Gated FFN weights (SwiGLU/GeGLU).</summary>
@@ -44,6 +48,16 @@ internal sealed class GpuBlock : IDisposable
             Norm2W = DeviceBuffer.From(dev, block.Norm2.NormWeight); owned.Add(Norm2W);
             if (block.Norm1.NormBias is { } b1) { Norm1B = DeviceBuffer.From(dev, b1); owned.Add(Norm1B); }
             if (block.Norm2.NormBias is { } b2) { Norm2B = DeviceBuffer.From(dev, b2); owned.Add(Norm2B); }
+            _pNorm1 = param(block.Norm1.NormWeight);
+            _pNorm2 = param(block.Norm2.NormWeight);
+            if (_pNorm1 is not null)
+            {
+                DNorm1 = new DeviceBuffer(dev, 1, block.Norm1.Dim); owned.Add(DNorm1);
+            }
+            if (_pNorm2 is not null)
+            {
+                DNorm2 = new DeviceBuffer(dev, 1, block.Norm2.Dim); owned.Add(DNorm2);
+            }
             LayerNorm = block.Norm1 is LayerNormLayer;
 
             var a = block.Attention;
@@ -71,7 +85,14 @@ internal sealed class GpuBlock : IDisposable
 
     private static GpuLinear Lin(GpuDevice dev, LinearLayer l, Func<Core.Tensors.Tensor<float>, Parameter?> param, List<IDisposable> owned)
     {
-        var gl = l is TrainingLinearLayer { HasLoRA: true } t ? new GpuLinear(dev, l, param(t.LoRAA!), param(t.LoRAB!)) : new GpuLinear(dev, l, null, null);
+        Parameter? weight = param(l.Weight);
+        Parameter? bias = l.Bias is null ? null : param(l.Bias);
+        Parameter? a = null, b = null;
+        if (l is TrainingLinearLayer { HasLoRA: true } t)
+        {
+            a = param(t.LoRAA!); b = param(t.LoRAB!);
+        }
+        var gl = new GpuLinear(dev, l, weight, bias, a, b);
         owned.Add(gl);
         return gl;
     }
@@ -85,10 +106,50 @@ internal sealed class GpuBlock : IDisposable
         if (W2 is not null) yield return W2;
     }
 
+    /// <summary>Upload host-updated norm and linear weights (trainable ones only).</summary>
+    public void SyncWeightsToDevice()
+    {
+        if (_pNorm1 is not null) Norm1W.Tensor.Upload(_pNorm1.Data.Data);
+        if (_pNorm2 is not null) Norm2W.Tensor.Upload(_pNorm2.Data.Data);
+        foreach (var l in Linears()) l.SyncWeightsToDevice();
+    }
+
+    public void ZeroWeightGrads()
+    {
+        DNorm1?.Tensor.Zero(); DNorm2?.Tensor.Zero();
+        foreach (var l in Linears()) l.ZeroWeightGrads();
+    }
+
+    public void ZeroLoRAGrads() { foreach (var l in Linears()) l.ZeroLoRAGrads(); }
+    public void SyncLoRAToDevice() { foreach (var l in Linears()) l.SyncLoRAToDevice(); }
+
+    public void AccumulateWeightGradsToHost()
+    {
+        AccumulateNorm(_pNorm1, DNorm1);
+        AccumulateNorm(_pNorm2, DNorm2);
+        foreach (var l in Linears()) l.AccumulateWeightGradsToHost();
+    }
+
+    public void AccumulateLoRAGradsToHost() { foreach (var l in Linears()) l.AccumulateLoRAGradsToHost(); }
+
+    private static void AccumulateNorm(Parameter? parameter, DeviceBuffer? deviceGrad)
+    {
+        if (parameter is null || deviceGrad is null) return;
+        int count = deviceGrad.Tensor.Length;
+        var scratch = System.Buffers.ArrayPool<float>.Shared.Rent(count);
+        try
+        {
+            deviceGrad.Tensor.Download(scratch.AsSpan(0, count));
+            parameter.AccumulateGrad(scratch.AsSpan(0, count));
+        }
+        finally { System.Buffers.ArrayPool<float>.Shared.Return(scratch); }
+    }
+
     public void Dispose()
     {
         Norm1W.Dispose(); Norm2W.Dispose();
         Norm1B?.Dispose(); Norm2B?.Dispose();
+        DNorm1?.Dispose(); DNorm2?.Dispose();
         foreach (var l in Linears()) l.Dispose();
     }
 }
