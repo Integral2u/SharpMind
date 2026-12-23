@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Training loop safety** - `TrainLoop` rejects a non-finite loss or gradient
+  norm before the optimizer can persist NaN into the weights, logs failed
+  validation callbacks and best-checkpoint saves instead of swallowing them,
+  computes the gradient norm through the selected `TrainingOps` SIMD/scalar
+  kernels even when clipping is off, and keeps a cancelled partial accumulation
+  window out of the committed data cursor so resume replays it.
+- **Strict checkpoint and optimizer loading** - `Checkpoint.Load` and warm
+  restart now reject checkpoints that omit any model parameter, and
+  `AdamW.LoadState` reads the moment tensors with `ReadExactly` so a truncated
+  `optimizer.bin` fails with `InvalidDataException` instead of loading partial
+  state.
+
 ## [1.1.5.0] - 2026-12-23
 
 ### Added

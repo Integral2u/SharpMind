@@ -111,8 +111,8 @@ public sealed class AdamW : IOptimizer
         _lr = reader.ReadSingle();
         for (int i = 0; i < _m.Length; i++)
         {
-            reader.Read(MemoryMarshal.AsBytes(_m[i].AsSpan()));
-            reader.Read(MemoryMarshal.AsBytes(_v[i].AsSpan()));
+            ReadFloats(reader, _m[i], $"AdamW m for '{_parameters[i].Name}'");
+            ReadFloats(reader, _v[i], $"AdamW v for '{_parameters[i].Name}'");
         }
     }
 

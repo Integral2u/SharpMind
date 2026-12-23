@@ -346,6 +346,10 @@ public static class Checkpoint
             }
         }
 
+        // Every model parameter must have come from the checkpoint; a missing
+        // tensor would otherwise silently keep the destination's stale value.
+        ThrowIfMissingParameters(directory, paramIndices);
+
         // Read metadata first (needed for optimizer step)
         CheckpointMeta meta = ReadMeta(directory);
 
@@ -479,6 +483,8 @@ public static class Checkpoint
             throw new InvalidDataException(
                 $"Checkpoint '{directory}' has no '{growableParameterName}' tensor to warm-restart from.");
 
+        ThrowIfMissingParameters(directory, paramIndices);
+
         var meta = ReadMeta(directory);
         if (optimizer is not null)
         {
@@ -492,6 +498,27 @@ public static class Checkpoint
             }
         }
         return meta;
+    }
+
+    private static void ThrowIfMissingParameters(
+        string directory,
+        Dictionary<string, Queue<int>> paramIndices)
+    {
+        List<string>? missing = null;
+        foreach (var (name, pending) in paramIndices)
+        {
+            if (pending.Count == 0) continue;
+            missing ??= [];
+            for (int i = 0; i < pending.Count; i++) missing.Add(name);
+        }
+        if (missing is null) return;
+
+        const int preview = 8;
+        string listed = string.Join(", ", missing.Take(preview));
+        if (missing.Count > preview)
+            listed += $", ... ({missing.Count - preview} more)";
+        throw new InvalidDataException(
+            $"Checkpoint '{directory}' is missing {missing.Count} model parameter(s): {listed}.");
     }
 
     private static byte[] ReadBytesExactly(BinaryReader reader, int count, string what)

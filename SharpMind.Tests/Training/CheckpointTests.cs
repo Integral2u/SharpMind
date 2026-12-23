@@ -131,6 +131,33 @@ public sealed class CheckpointTests
     }
 
     [Fact]
+    public void Load_Throws_WhenCheckpointIsMissingAParameter()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "sm-missing-param-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var a = Tensor<float>.From([1f, 2f], 2);
+            using var b = Tensor<float>.From([3f, 4f], 2);
+            using var pA = new Parameter("a.weight", a);
+            using var pB = new Parameter("b.weight", b);
+            Checkpoint.Save(dir, [pA, pB]);
+
+            using var qA = new Parameter("a.weight", new Tensor<float>(2));
+            using var qB = new Parameter("b.weight", new Tensor<float>(2));
+            using var qC = new Parameter("c.weight", new Tensor<float>(2));
+
+            InvalidDataException ex = Assert.Throws<InvalidDataException>(
+                () => Checkpoint.Load(dir, [qA, qB, qC]));
+            Assert.Contains("missing", ex.Message);
+            Assert.Contains("c.weight", ex.Message);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
     public void ReadTensorElementCount_FindsTensorWithoutLoadingIt()
     {
         string dir = Path.Combine(Path.GetTempPath(), "sm-element-count-" + Guid.NewGuid().ToString("N"));
