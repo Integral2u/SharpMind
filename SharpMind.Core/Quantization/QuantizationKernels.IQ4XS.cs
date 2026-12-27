@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 
+using SharpMind.Core.Threading;
 namespace SharpMind.Core.Quantization;
 
 /// <summary>
@@ -233,7 +234,7 @@ public static partial class QuantizationKernels
         }
         else
         {
-            Parallel.For(0, M, row =>
+            ParallelWork.For(0, M, row =>
             {
                 float* pInRow = input + (long)row * K;
                 float* pOutRow = output + (long)row * N;
@@ -266,7 +267,7 @@ public static partial class QuantizationKernels
         }
         else
         {
-            Parallel.For(0, M, row =>
+            ParallelWork.For(0, M, row =>
             {
                 float* pInRow = input + (long)row * K;
                 float* pOutRow = output + (long)row * N;
@@ -299,7 +300,7 @@ public static partial class QuantizationKernels
         }
         else
         {
-            Parallel.For(0, M, row =>
+            ParallelWork.For(0, M, row =>
             {
                 float* pInRow = input + (long)row * K;
                 float* pOutRow = output + (long)row * N;

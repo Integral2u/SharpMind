@@ -4,6 +4,7 @@ using SharpMind.Core;
 using SharpMind.Core.Embeddings;
 using SharpMind.Core.Quantization;
 using SharpMind.Core.Tensors;
+using SharpMind.Core.Threading;
 using SharpMind.Core.Training;
 using SharpMind.Model.Config;
 
@@ -717,7 +718,7 @@ namespace SharpMind.Model.Layers.Attention;
 
             if (units > 1 && attnWork >= MinWorkForParallelHeads)
             {
-                Parallel.For(0, units, DoUnit);
+                ParallelWork.For(0, units, DoUnit);
             }
             else
             {

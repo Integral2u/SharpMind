@@ -76,7 +76,7 @@ public static partial class QuantizationKernels
         int K, int N)
     {
         int numChunks = (long)N * K >= MinWorkForDecodeParallel
-            ? Math.Min(Environment.ProcessorCount, N / MinColsPerChunk)
+            ? Math.Min(ParallelWork.MaxThreads, N / MinColsPerChunk)
             : 1;
 
         if (numChunks <= 1)

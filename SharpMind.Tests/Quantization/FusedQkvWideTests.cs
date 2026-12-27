@@ -44,6 +44,34 @@ public class FusedQkvWideTests
     }
 
     [Fact]
+    public unsafe void FusedPairMixedKindsMatchesSeparateProjections()
+    {
+        const int k = 256, nA = 24, nB = 16;
+        if (!Q6KWideWeights.IsSupported(k, nA) || !Q4KWideWeights.IsSupported(k, nB)) return;
+
+        var rng = new Random(303);
+        using var a = Q6KWideWeights.TryCreate(RandomQ6K(k, nA, rng), k, nA)!;
+        using var b = Q4KWideWeights.TryCreate(RandomQ4K(k, nB, rng), k, nB)!;
+        var fused = FusedWidePair.TryCreate(WideQkvPart.ForQ6K(a), WideQkvPart.ForQ4K(b));
+        Assert.NotNull(fused);
+
+        foreach (int m in new[] { 1, 5, 17 })
+        {
+            var input = RandomInput(m * k, rng);
+            var aRef = RunSingle(a, input, m, nA);
+            var bRef = RunSingle(b, input, m, nB);
+            var aGot = new float[m * nA];
+            var bGot = new float[m * nB];
+            fixed (float* pIn = input)
+            fixed (float* pA = aGot)
+            fixed (float* pB = bGot)
+                fused!.MatMul(pIn, pA, pB, m);
+            AssertExact(aRef, aGot);
+            AssertExact(bRef, bGot);
+        }
+    }
+
+    [Fact]
     public unsafe void LayerFusionPartsMatchLayerForward()
     {
         const int k = 64, nq = 24, nk = 16, nv = 32, seqLen = 2;

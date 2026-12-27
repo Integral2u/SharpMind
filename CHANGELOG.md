@@ -33,6 +33,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   are now per-layer buffers and the output is rented from the workspace. On
   `Qwen3.5-2B-Q4_K_M`, decode allocation fell from ~588 KB/token to ~105 KB/token
   (gen0 collections 10 -> 1 per 32 tokens), with identical greedy output.
+- **DeltaNet QKV+gate fusion** - `DeltaNetLayer` now runs its `attn_qkv` and
+  `attn_gate` projections through a shared `FusedWidePair` dispatch even when
+  their quant layouts differ (e.g. Q6_K qkv with Q4_K gate), quantizing the shared
+  input per layout and using one parallel dispatch. On `Qwen3.5-2B-Q4_K_M`, the
+  `stages` matmul count fell from 154 to 136 calls/token (one saved per recurrent
+  layer) and decode allocation dropped to ~90 KB/token with unchanged greedy output.
+- **Configurable CPU thread budget** - `ParallelWork.MaxThreads` (or the
+  `SHARPMIND_THREADS` environment variable) caps compute threads from 1 to
+  `Environment.ProcessorCount` without recreating the worker pool; chunk heuristics
+  and attention parallelism use the same budget, and concurrent fallback calls pass
+  it to `ParallelOptions`. Useful when inference shares a host with training.
 
 ### Fixed
 

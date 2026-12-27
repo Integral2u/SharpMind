@@ -667,7 +667,7 @@ public sealed unsafe class WideByteWeights : IDisposable
 
                 int chunks = ParallelChunkOverride > 0
                     ? Math.Min(_groups, ParallelChunkOverride)
-                    : Math.Min(_groups, Environment.ProcessorCount * 2);
+                    : Math.Min(_groups, ParallelWork.MaxThreads * 2);
                 if (chunks <= 1)
                 {
                     Dispatch(0, _groups, q, d32, s16, s32, output, m, n);

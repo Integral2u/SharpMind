@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 
+using SharpMind.Core.Threading;
 namespace SharpMind.Core.Quantization;
 
 public static partial class QuantizationKernels
@@ -309,12 +310,12 @@ public static partial class QuantizationKernels
 
         // Same column split as the F16/F32 parallel paths: contiguous spans in
         // 16-column quanta so two threads never share an output cache line.
-        int target = Math.Max(1, N / Environment.ProcessorCount);
+        int target = Math.Max(1, N / ParallelWork.MaxThreads);
         int chunkSize = (target + 15) & ~15;
         int numChunks = (N + chunkSize - 1) / chunkSize;
 
         long inputAddr = (long)input, weightsAddr = (long)rawWeights, outputAddr = (long)output;
-        Parallel.For(0, numChunks, chunkIdx =>
+        ParallelWork.For(0, numChunks, chunkIdx =>
         {
             int colStart = chunkIdx * chunkSize;
             int colEnd = Math.Min(colStart + chunkSize, N);

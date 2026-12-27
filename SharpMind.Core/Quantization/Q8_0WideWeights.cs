@@ -250,7 +250,7 @@ public sealed unsafe class Q8_0WideWeights : IDisposable
             ? Math.Min(pairs, ParallelChunkOverride)
             : (long)m * n * k < MinParallelWork
                 ? 1
-                : Math.Min(pairs, Environment.ProcessorCount * 2);
+                : Math.Min(pairs, ParallelWork.MaxThreads * 2);
         int perChunk = (pairs + chunks - 1) / chunks;
         chunks = (pairs + perChunk - 1) / perChunk;
         if (chunks <= 1)

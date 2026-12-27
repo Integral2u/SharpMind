@@ -42,6 +42,22 @@ internal readonly struct WideQkvPart
         WideQkvKind.Q6_K => Q6K!.InFeatures,
         _ => Byte!.InFeatures,
     };
+
+    public int OutFeatures => Kind switch
+    {
+        WideQkvKind.Q8_0 => Q8!.OutFeatures,
+        WideQkvKind.Q4_K => Q4K!.OutFeatures,
+        WideQkvKind.Q6_K => Q6K!.OutFeatures,
+        _ => Byte!.OutFeatures,
+    };
+
+    public int UnitCount => Kind switch
+    {
+        WideQkvKind.Q8_0 => Q8!.PairCount,
+        WideQkvKind.Q4_K => Q4K!.GroupCount,
+        WideQkvKind.Q6_K => Q6K!.GroupCount,
+        _ => Byte!.GroupCount,
+    };
 }
 
 /// <summary>
@@ -138,7 +154,7 @@ internal sealed unsafe class FusedQkvWide
             ? Math.Min(units, overrideChunks)
             : (long)m * totalN * k < MinParallelWork
                 ? 1
-                : Math.Min(units, Environment.ProcessorCount * 2);
+                : Math.Min(units, ParallelWork.MaxThreads * 2);
         if (chunks <= 1) return 1;
         int perChunk = (units + chunks - 1) / chunks;
         return (units + perChunk - 1) / perChunk;

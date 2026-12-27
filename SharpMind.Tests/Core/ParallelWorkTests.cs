@@ -43,4 +43,22 @@ public class ParallelWorkTests
         ParallelWork.For(0, 12, i => Interlocked.Increment(ref seen[i]));
         Assert.All(seen, value => Assert.Equal(1, value));
     }
+
+    [Fact]
+    public void MaxThreadsKnobCapsWorkersAndRestores()
+    {
+        int old = ParallelWork.MaxThreads;
+        try
+        {
+            ParallelWork.MaxThreads = 2;
+            Assert.Equal(Math.Min(2, Environment.ProcessorCount), ParallelWork.MaxThreads);
+            var seen = new int[64];
+            ParallelWork.For(0, seen.Length, i => Interlocked.Increment(ref seen[i]));
+            Assert.All(seen, value => Assert.Equal(1, value));
+        }
+        finally
+        {
+            ParallelWork.MaxThreads = old;
+        }
+    }
 }

@@ -260,7 +260,7 @@ public sealed unsafe class Q4KWideWeights : IDisposable
             ? Math.Min(_groups, ParallelChunkOverride)
             : (long)m * n * k < MinParallelWork
                 ? 1
-                : Math.Min(_groups, Environment.ProcessorCount * 2);
+                : Math.Min(_groups, ParallelWork.MaxThreads * 2);
 
         if (chunks <= 1)
         {
