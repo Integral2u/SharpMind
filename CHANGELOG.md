@@ -27,6 +27,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Small and medium models prefill longer prompts in fewer chunks; non-contiguous
   KV caches keep the conservative 64-token cap, and tight/custom workspaces
   resolve smaller chunks rather than overflowing.
+- **DeltaNetLayer reuses per-token scratch** - Qwen3.5's hybrid Gated DeltaNet
+  layers allocated a fresh conv row (`2 * SsmKeyDim + SsmValueDim` floats), a
+  residual row and an output tensor on every decode step. The two scratch rows
+  are now per-layer buffers and the output is rented from the workspace. On
+  `Qwen3.5-2B-Q4_K_M`, decode allocation fell from ~588 KB/token to ~105 KB/token
+  (gen0 collections 10 -> 1 per 32 tokens), with identical greedy output.
 
 ### Fixed
 

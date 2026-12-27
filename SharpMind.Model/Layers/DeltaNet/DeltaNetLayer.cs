@@ -40,6 +40,8 @@ public sealed class DeltaNetLayer : IDisposable
 
     private readonly Tensor<float> _fallbackConvState;
     private readonly Tensor<float> _fallbackDeltaState;
+    private readonly float[] _convRowScratch;
+    private readonly float[] _residualScratch;
     private bool _disposed;
 
     public DeltaNetLayer(ModelConfig config, QuantizationOps qOps,
@@ -79,6 +81,11 @@ public sealed class DeltaNetLayer : IDisposable
 
         _fallbackConvState = new Tensor<float>(1, config.SsmConvKernel - 1, convDim);
         _fallbackDeltaState = new Tensor<float>(1, nVHeads, config.SsmStateSize * config.SsmValueHeadDim);
+        // Forward is serialised per model (the serving lease and generators hold the
+        // transformer for a forward pass), so these per-layer scratch rows can be
+        // reused instead of allocating a 24 KB conv row and residual every token.
+        _convRowScratch = new float[convDim];
+        _residualScratch = new float[config.SsmValueHeadDim];
     }
 
     public LinearLayer Wqkv => _wqkv;
@@ -204,9 +211,20 @@ public sealed class DeltaNetLayer : IDisposable
             throw new InvalidOperationException(
                 $"DeltaNetCache holds {convState.Shape[0]} sequence(s) but this forward sees {batch}.");
 
-        var output = x.Rank == 3
-            ? new Tensor<float>(batch, seq, valueDim)
-            : new Tensor<float>(seq, valueDim);
+        Tensor<float> output;
+        if (workspace != null)
+        {
+            Span<int> dims = stackalloc int[x.Rank];
+            x.Shape.CopyDims(dims);
+            dims[^1] = valueDim;
+            output = workspace.Rent<float>(dims);
+        }
+        else
+        {
+            output = x.Rank == 3
+                ? new Tensor<float>(batch, seq, valueDim)
+                : new Tensor<float>(seq, valueDim);
+        }
 
         var qkvData = qkvProjected.Data;
         var zData = z.Data;
@@ -222,8 +240,8 @@ public sealed class DeltaNetLayer : IDisposable
 
         int convStateStride = stateRows * convDim;
         int deltaLayerStride = keyHeadDim * valueHeadDim;
-        var convRow = new float[convDim];
-        var residual = new float[valueHeadDim];
+        var convRow = _convRowScratch;
+        var residual = _residualScratch;
 
         for (int b = 0; b < batch; b++)
         {
