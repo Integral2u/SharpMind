@@ -3425,6 +3425,7 @@ static async Task<int> RunBenchAsync(string path, string[] args)
     bool serialMm = args.Any(a => a.Equals("serialmm", StringComparison.OrdinalIgnoreCase));
     bool noWide = args.Any(a => a.Equals("nowide", StringComparison.OrdinalIgnoreCase));
     bool q4kByte = args.Any(a => a.Equals("q4kbyte", StringComparison.OrdinalIgnoreCase));
+    bool headPair = args.Any(a => a.Equals("headpair", StringComparison.OrdinalIgnoreCase));
     bool printIds = args.Any(a => a.Equals("ids", StringComparison.OrdinalIgnoreCase));
     int reps = 3;
     int chunkOverride = 0;
@@ -3463,10 +3464,12 @@ static async Task<int> RunBenchAsync(string path, string[] args)
     bool oldWide = Q8_0WideWeights.Enabled;
     int oldChunks = Q8_0WideWeights.ParallelChunkOverride;
     bool oldQ4KByte = WideByteWeights.UseForQ4K;
+    bool oldHeadPair = Q8_0WideWeights.UsePairKernelForLargeOutput;
     try
     {
         if (noWide) Q8_0WideWeights.Enabled = false;
         Q8_0WideWeights.ParallelChunkOverride = chunkOverride;
+        Q8_0WideWeights.UsePairKernelForLargeOutput = headPair;
         WideByteWeights.UseForQ4K = q4kByte;
 
         var sharpConfig = modelConfig.ForModel();
@@ -3547,7 +3550,7 @@ static async Task<int> RunBenchAsync(string path, string[] args)
         Console.WriteLine($"BENCH median {medTps:F2} tok/s  {medMs:F2} ms/tok  {medAlloc} B/tok  " +
                           $"reps={results.Count} warmup={warmup} measure={measure} " +
                           $"mode={(full ? "Full" : "Streaming")} resident={resident} " +
-                          $"serialmm={serialMm} nowide={noWide} q4kbyte={q4kByte} " +
+                          $"serialmm={serialMm} nowide={noWide} q4kbyte={q4kByte} headpair={headPair} " +
                           $"chunks={(chunkOverride == 0 ? "auto" : chunkOverride)} cores={Environment.ProcessorCount}");
         Console.WriteLine($"OUT: {results[0].Text}");
         if (printIds)
@@ -3568,6 +3571,7 @@ static async Task<int> RunBenchAsync(string path, string[] args)
     {
         Q8_0WideWeights.Enabled = oldWide;
         Q8_0WideWeights.ParallelChunkOverride = oldChunks;
+        Q8_0WideWeights.UsePairKernelForLargeOutput = oldHeadPair;
         WideByteWeights.UseForQ4K = oldQ4KByte;
     }
 }
@@ -3739,6 +3743,10 @@ static async Task<int> RunStagesAsync(string path, string[] args)
 
     Console.WriteLine($"OK  arch={meta.GetString("general.architecture")} tokenizer={tokenizer.VocabSize} ctx={modelConfig.MaxSeqLen}");
 
+    bool headPair = args.Any(a => a.Equals("headpair", StringComparison.OrdinalIgnoreCase));
+    bool oldHeadPair = Q8_0WideWeights.UsePairKernelForLargeOutput;
+    Q8_0WideWeights.UsePairKernelForLargeOutput = headPair;
+
     try
     {
         var sharpConfig = modelConfig.ForModel();
@@ -3863,6 +3871,10 @@ static async Task<int> RunStagesAsync(string path, string[] args)
     {
         Console.WriteLine($"\nFAILED: {ex}");
         return 1;
+    }
+    finally
+    {
+        Q8_0WideWeights.UsePairKernelForLargeOutput = oldHeadPair;
     }
 }
 

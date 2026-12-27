@@ -1,8 +1,10 @@
 using JigSawDotNet;
 using System.Buffers;
 using System.Runtime.CompilerServices;
-using SharpMind.Core.Threading;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
+using SharpMind.Core.Threading;
 
 namespace SharpMind.Core.Quantization;
 
@@ -16,6 +18,8 @@ public sealed unsafe class WideByteWeights : IDisposable
 {
     public const int RowsPerGroup = 8;
     private const int ScaleBytes = 8 * sizeof(ushort) * 2;
+    private const int StackScratchBytes = 8 * 1024;
+    private const float MinQuantizableMax = 1e-30f;
 
     /// <summary>Total repack bytes across all live layers; the layer falls back when it would exceed this.</summary>
     public static long MaxRepackBytes
@@ -631,65 +635,82 @@ public sealed unsafe class WideByteWeights : IDisposable
         int s32Bytes = checked(m * blocks32 * sizeof(int));
         int scratchBytes = checked(qBytes + dBytes + s16Bytes + s32Bytes + 16);
 
+        if (scratchBytes <= StackScratchBytes)
+        {
+            byte* scratch = stackalloc byte[scratchBytes];
+            MatMulCore(input, output, m, scratch);
+            return;
+        }
+
         byte[] rented = ArrayPool<byte>.Shared.Rent(scratchBytes);
         try
         {
             fixed (byte* scratch = rented)
-            {
-                byte* p = scratch;
-                sbyte* q = (sbyte*)p;
-                p += qBytes;
-                float* d32 = (float*)p;
-                p += dBytes;
-                int* s16 = (int*)p;
-                p += s16Bytes;
-                int* s32 = (int*)p;
-
-                if (m >= 16)
-                {
-                    long pin = (long)input, pq = (long)q, pd = (long)d32,
-                        p16 = (long)s16, p32 = (long)s32;
-                    ParallelWork.For(0, m, row =>
-                        QuantizeRow((float*)pin + (long)row * k, k,
-                            (sbyte*)pq + (long)row * k,
-                            (float*)pd + (long)row * blocks32,
-                            (int*)p16 + (long)row * blocks16,
-                            (int*)p32 + (long)row * blocks32));
-                }
-                else
-                {
-                    for (int row = 0; row < m; row++)
-                        QuantizeRow(input + (long)row * k, k, q + (long)row * k,
-                            d32 + (long)row * blocks32,
-                            s16 + (long)row * blocks16,
-                            s32 + (long)row * blocks32);
-                }
-
-                int chunks = ParallelChunkOverride > 0
-                    ? Math.Min(_groups, ParallelChunkOverride)
-                    : Math.Min(_groups, ParallelWork.MaxThreads * 2);
-                if (chunks <= 1)
-                {
-                    Dispatch(0, _groups, q, d32, s16, s32, output, m, n);
-                }
-                else
-                {
-                    int perChunk = (_groups + chunks - 1) / chunks;
-                    chunks = (_groups + perChunk - 1) / perChunk;
-                    long pw = (long)_p, pq = (long)q, pd = (long)d32,
-                        po = (long)output;
-                    long p16 = (long)s16, p32 = (long)s32;
-                    ParallelWork.For(0, chunks, c =>
-                        Dispatch((byte*)pw, c * perChunk,
-                            Math.Min(_groups, (c + 1) * perChunk),
-                            (sbyte*)pq, (float*)pd, (int*)p16, (int*)p32,
-                            (float*)po, m, n));
-                }
-            }
+                MatMulCore(input, output, m, scratch);
         }
         finally
         {
             ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    private void MatMulCore(float* input, float* output, int m, byte* scratch)
+    {
+        int k = InFeatures, n = OutFeatures;
+        int blocks32 = k / 32;
+        int blocks16 = k / 16;
+        int qBytes = checked(m * k);
+        int dBytes = checked(m * blocks32 * sizeof(float));
+        int s16Bytes = checked(m * blocks16 * sizeof(int));
+
+        byte* p = scratch;
+        sbyte* q = (sbyte*)p;
+        p += qBytes;
+        float* d32 = (float*)p;
+        p += dBytes;
+        int* s16 = (int*)p;
+        p += s16Bytes;
+        int* s32 = (int*)p;
+
+        if (m >= 16)
+        {
+            long pin = (long)input, pq = (long)q, pd = (long)d32,
+                p16 = (long)s16, p32 = (long)s32;
+            ParallelWork.For(0, m, row =>
+                QuantizeRow((float*)pin + (long)row * k, k,
+                    (sbyte*)pq + (long)row * k,
+                    (float*)pd + (long)row * blocks32,
+                    (int*)p16 + (long)row * blocks16,
+                    (int*)p32 + (long)row * blocks32));
+        }
+        else
+        {
+            for (int row = 0; row < m; row++)
+                QuantizeRow(input + (long)row * k, k, q + (long)row * k,
+                    d32 + (long)row * blocks32,
+                    s16 + (long)row * blocks16,
+                    s32 + (long)row * blocks32);
+        }
+
+        int chunks = ParallelChunkOverride > 0
+            ? Math.Min(_groups, ParallelChunkOverride)
+            : Math.Min(_groups, ParallelWork.MaxThreads * 2);
+        if (chunks <= 1)
+        {
+            Dispatch(0, _groups, q, d32, s16, s32, output, m, n);
+        }
+        else
+        {
+            int perChunk = (_groups + chunks - 1) / chunks;
+            chunks = (_groups + perChunk - 1) / perChunk;
+            long pw = (long)_p, pq = (long)q, pd = (long)d32,
+                po = (long)output;
+            long p16 = (long)s16, p32 = (long)s32;
+            ParallelWork.For(0, chunks, c =>
+                Dispatch((byte*)pw, c * perChunk,
+                    Math.Min(_groups, (c + 1) * perChunk),
+                    (sbyte*)pq, (float*)pd, (int*)p16, (int*)p32,
+                    (float*)po, m, n));
         }
     }
 
@@ -704,6 +725,60 @@ public sealed unsafe class WideByteWeights : IDisposable
     internal static void QuantizeRow(float* x, int inFeatures, sbyte* q, float* d32,
         int* s16, int* s32)
     {
+        if (Avx2.IsSupported && Avx.IsSupported && Sse2.IsSupported)
+        {
+            QuantizeRowAvx2(x, inFeatures, q, d32, s16, s32);
+            return;
+        }
+        QuantizeRowScalar(x, inFeatures, q, d32, s16, s32);
+    }
+
+    private static void QuantizeRowAvx2(float* x, int inFeatures, sbyte* q, float* d32,
+        int* s16, int* s32)
+    {
+        var absMask = Vector256.Create(0x7FFFFFFF).AsSingle();
+        int blocks32 = inFeatures / 32;
+        for (int b = 0; b < blocks32; b++)
+        {
+            int at = b * 32;
+            var v0 = Avx.LoadVector256(x + at);
+            var v1 = Avx.LoadVector256(x + at + 8);
+            var v2 = Avx.LoadVector256(x + at + 16);
+            var v3 = Avx.LoadVector256(x + at + 24);
+            var mx = Avx.Max(Avx.Max(Avx.And(v0, absMask), Avx.And(v1, absMask)),
+                             Avx.Max(Avx.And(v2, absMask), Avx.And(v3, absMask)));
+            var m4 = Sse.Max(mx.GetLower(), mx.GetUpper());
+            m4 = Sse.Max(m4, Sse.MoveHighToLow(m4, m4));
+            float amax = MathF.Max(m4.ToScalar(), m4.GetElement(1));
+            d32[b] = amax / 127f;
+            var id = Vector256.Create(amax >= MinQuantizableMax ? 127f / amax : 0f);
+            StoreInt8(q + at, v0, v1, id);
+            StoreInt8(q + at + 16, v2, v3, id);
+
+            int sum0 = 0, sum1 = 0;
+            sbyte* qb = q + at;
+            for (int i = 0; i < 16; i++) sum0 += qb[i];
+            for (int i = 16; i < 32; i++) sum1 += qb[i];
+            s16[b * 2] = sum0;
+            s16[b * 2 + 1] = sum1;
+            s32[b] = sum0 + sum1;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StoreInt8(sbyte* q, Vector256<float> a, Vector256<float> b, Vector256<float> id)
+    {
+        var ia = Avx.ConvertToVector256Int32(Avx.Multiply(a, id));
+        var ib = Avx.ConvertToVector256Int32(Avx.Multiply(b, id));
+        var bytes = Sse2.PackSignedSaturate(
+            Sse2.PackSignedSaturate(ia.GetLower(), ia.GetUpper()),
+            Sse2.PackSignedSaturate(ib.GetLower(), ib.GetUpper()));
+        Sse2.Store(q, bytes);
+    }
+
+    private static void QuantizeRowScalar(float* x, int inFeatures, sbyte* q, float* d32,
+        int* s16, int* s32)
+    {
         int blocks32 = inFeatures / 32;
         for (int b = 0; b < blocks32; b++)
         {
@@ -713,7 +788,7 @@ public sealed unsafe class WideByteWeights : IDisposable
                 amax = MathF.Max(amax, MathF.Abs(x[at + i]));
 
             float d = amax / 127f;
-            float id = amax >= 1e-30f ? 127f / amax : 0f;
+            float id = amax >= MinQuantizableMax ? 127f / amax : 0f;
             d32[b] = d;
 
             int sum0 = 0, sum1 = 0;

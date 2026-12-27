@@ -44,6 +44,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `Environment.ProcessorCount` without recreating the worker pool; chunk heuristics
   and attention parallelism use the same budget, and concurrent fallback calls pass
   it to `ParallelOptions`. Useful when inference shares a host with training.
+- **WideByte AVX2 activation quantization** - `WideByteWeights.QuantizeRow`
+  now uses the same AVX2 abs/max/convert/pack path as Q8_0/Q4_K/Q6_K (with a
+  scalar fallback), and small standalone WideByte matmuls keep their scratch on
+  the stack instead of renting `ArrayPool`. Helps Q4_0, Q2_K, Q3_K and IQ-format
+  models; the `Q8_0WideWeights.UsePairKernelForLargeOutput` diagnostic A/B knob
+  was measured slower on the Q8_0 vocabulary head and stays off by default.
 
 ### Fixed
 

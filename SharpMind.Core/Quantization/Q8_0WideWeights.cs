@@ -62,6 +62,13 @@ public sealed unsafe class Q8_0WideWeights : IDisposable
     /// <summary>Diagnostic A/B knob for the two-group microkernel; production keeps it on.</summary>
     public static bool UsePairKernel { get; set; } = true;
 
+    /// <summary>
+    /// Diagnostic A/B knob: allow the two-group microkernel for large-output matrices
+    /// (vocabulary heads, where <see cref="LargeOutputThreshold"/> normally forces the
+    /// single-group kernel). Production keeps this off.
+    /// </summary>
+    public static bool UsePairKernelForLargeOutput { get; set; }
+
     private readonly byte[] _data;
     private readonly byte* _p;
     private readonly int _blocks;
@@ -84,7 +91,8 @@ public sealed unsafe class Q8_0WideWeights : IDisposable
     internal void RunPairsRange(int fromPair, int toPair, float* output, sbyte* aq, float* ad, int m)
     {
         if (fromPair >= toPair) return;
-        bool usePair = UsePairKernel && OutFeatures < LargeOutputThreshold;
+        bool usePair = UsePairKernel &&
+            (OutFeatures < LargeOutputThreshold || UsePairKernelForLargeOutput);
         RunPairs(fromPair, toPair, output, aq, ad, m, usePair);
     }
 
@@ -245,7 +253,7 @@ public sealed unsafe class Q8_0WideWeights : IDisposable
 
         int pairs = (_groups + 1) / 2;
         bool largeOutput = n >= LargeOutputThreshold;
-        bool usePair = UsePairKernel && !largeOutput;
+        bool usePair = UsePairKernel && (!largeOutput || UsePairKernelForLargeOutput);
         int chunks = ParallelChunkOverride > 0
             ? Math.Min(pairs, ParallelChunkOverride)
             : (long)m * n * k < MinParallelWork
