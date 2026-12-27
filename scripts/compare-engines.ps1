@@ -8,7 +8,7 @@ param(
     [string[]]$Models = @(),
     [switch]$Extended,
     [string]$ModelsDir = 'C:\Users\tarra\SharpMind\Models',
-    [string]$Prompt = 'What is the capital of France?',
+    [string]$Prompt = 'The capital of France is',
     [int]$Threads = 4,
     [int]$WarmupTokens = 16,
     [int]$MeasureTokens = 64,
@@ -34,27 +34,41 @@ if ([string]::IsNullOrWhiteSpace($OutputDir)) {
 }
 if (-not (Test-Path $OutputDir)) { New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null }
 
+# Fair suite: models all three engines can load (Llama, Qwen2/2.5/3, DeepSeek, Phi).
 $defaultModels = @(
+    @{ Name = 'SmolLM2-135M-Q4_K_M'; File = 'SmolLM2-135M-Instruct.Q4_K_M.gguf' },
+    @{ Name = 'qwen2-0.5B-Q4_K_M'; File = 'qwen2-0_5b-instruct-q4_k_m.gguf' },
     @{ Name = 'qwen2-0.5B-Q8_0'; File = 'qwen2-0_5b-instruct-q8_0.gguf' },
-    @{ Name = 'Llama-3.2-1B-Q8_0'; File = 'Llama-3.2-1B-Instruct-Q8_0.gguf' },
+    @{ Name = 'qwen2.5-0.5B-Q8_0'; File = 'qwen2.5-0.5b-instruct-q8_0.gguf' },
+    @{ Name = 'Qwen3-0.6B-Q8_0'; File = 'Qwen3-0.6B-Q8_0.gguf' },
+    @{ Name = 'TinyLlama-1.1B-Q4_K_M'; File = 'TinyLlama-1.1B-Chat-v1.0.Q4_K_M.gguf' },
     @{ Name = 'Llama-3.2-1B-Q4_K_M'; File = 'Llama-3.2-1B-Instruct-Q4_K_M.gguf' },
-    @{ Name = 'gemma-3-270m-Q8_0'; File = 'gemma-3-270m-it-Q8_0.gguf' }
+    @{ Name = 'Llama-3.2-1B-Q8_0'; File = 'Llama-3.2-1B-Instruct-Q8_0.gguf' },
+    @{ Name = 'DeepSeek-R1-1.5B-Q8_0'; File = 'DeepSeek-R1-Distill-Qwen-1.5B-Q8_0.gguf' },
+    @{ Name = 'Phi-3-mini-Q4'; File = 'Phi-3-mini-4k-instruct-q4.gguf' }
 )
 if ($Extended) {
+    $defaultModels += @{ Name = 'Qwen2.5-1.5B-F16'; File = 'Qwen2.5-1.5B-Instruct-f16.gguf' }
+    $defaultModels += @{ Name = 'gemma-3-270m-Q8_0'; File = 'gemma-3-270m-it-Q8_0.gguf' }
     $defaultModels += @{ Name = 'Qwen3.5-2B-Q4_K_M'; File = 'Qwen3.5-2B-Q4_K_M.gguf' }
+    $defaultModels += @{ Name = 'Ministral-3B-Q8_0'; File = 'Ministral-3-3B-Instruct-2512-Q8_0.gguf' }
 }
 if ($Models.Count -gt 0) {
     $selected = @()
-    foreach ($m in $Models) {
-        $found = $defaultModels | Where-Object { $_.Name -eq $m -or $_.File -eq $m } | Select-Object -First 1
-        if ($null -eq $found) {
-            $file = $m
-            if (-not (Test-Path (Join-Path $ModelsDir $file)) -and (Test-Path (Join-Path $ModelsDir ($file + '.gguf')))) {
-                $file = $file + '.gguf'
+    foreach ($item in $Models) {
+        foreach ($rawName in $item.Split(',')) {
+            $m = $rawName.Trim()
+            if ($m.Length -eq 0) { continue }
+            $found = $defaultModels | Where-Object { $_.Name -eq $m -or $_.File -eq $m } | Select-Object -First 1
+            if ($null -eq $found) {
+                $file = $m
+                if (-not (Test-Path (Join-Path $ModelsDir $file)) -and (Test-Path (Join-Path $ModelsDir ($file + '.gguf')))) {
+                    $file = $file + '.gguf'
+                }
+                $selected += @{ Name = [IO.Path]::GetFileNameWithoutExtension($m); File = $file }
+            } else {
+                $selected += $found
             }
-            $selected += @{ Name = [IO.Path]::GetFileNameWithoutExtension($m); File = $file }
-        } else {
-            $selected += $found
         }
     }
     $defaultModels = $selected
@@ -190,10 +204,15 @@ function Run-DotLlm {
         $decode = $null
         $load = $null
         $prefill = $null
+        $generated = $null
         if ($null -ne $parsed.timings) {
             if ($null -ne $parsed.timings.decode_tok_s) { $decode = [double]$parsed.timings.decode_tok_s }
             if ($null -ne $parsed.timings.load_ms) { $load = [double]$parsed.timings.load_ms }
             if ($null -ne $parsed.timings.prefill_tok_s) { $prefill = [double]$parsed.timings.prefill_tok_s }
+        }
+        if ($null -ne $parsed.usage) { $generated = $parsed.usage.generated_tokens }
+        if ($null -eq $decode -or $decode -le 0 -or $null -eq $generated -or $generated -le 0) {
+            return [pscustomobject]@{ Engine = 'dotLLM'; Status = 'empty'; Decode = $null; Text = ''; Error = ('model stopped before decoding (generated_tokens=' + $generated + ')'); LoadMs = $load; PrefillTokS = $prefill }
         }
         $text = ''
         if ($null -ne $parsed.text) { $text = [string]$parsed.text }
@@ -245,41 +264,29 @@ foreach ($model in $defaultModels) {
     $fileInfo = Get-Item $modelPath
     Write-Output ("`n--- {0} ({1:N2} GB) ---" -f $model.Name, ($fileInfo.Length / 1GB))
 
-    $available = @()
-    foreach ($engine in $Engines) {
-        $warm = Invoke-Engine -Engine $engine -ModelPath $modelPath -Warmup $WarmupTokens -Measure 4
-        if ($warm.Status -ne 'ok') {
-            Write-Output ("  {0,-10} {1}: {2}" -f $engine, $warm.Status, $warm.Error)
-            $summaryRows.Add([pscustomobject]@{
-                Model = $model.Name; Engine = $engine; Status = $warm.Status;
-                MedianTokS = $null; MinTokS = $null; MaxTokS = $null; Runs = 0;
-                LoadMs = $warm.LoadMs; PrefillTokS = $warm.PrefillTokS; Error = $warm.Error; Text = ''
-            })
-            continue
-        }
-        $available += $engine
-    }
-
+    $available = @($Engines)
     $valuesByEngine = @{}
     $lastByEngine = @{}
+    $failed = @{}
     foreach ($engine in $available) { $valuesByEngine[$engine] = @(); $lastByEngine[$engine] = $null }
 
     for ($round = 0; $round -lt $Reps; $round++) {
         for ($i = 0; $i -lt $available.Count; $i++) {
             $engine = $available[($i + $round) % $available.Count]
+            if ($failed.ContainsKey($engine)) { continue }
             $r = Invoke-Engine -Engine $engine -ModelPath $modelPath -Warmup $WarmupTokens -Measure $MeasureTokens
             $rawRows.Add([pscustomobject]@{
                 Model = $model.Name; Engine = $engine; Round = $round + 1; Status = $r.Status;
                 DecodeTokS = $r.Decode; LoadMs = $r.LoadMs; PrefillTokS = $r.PrefillTokS;
                 Error = $r.Error; Text = $r.Text
             })
+            $lastByEngine[$engine] = $r
             if ($r.Status -eq 'ok' -and $null -ne $r.Decode) {
                 $valuesByEngine[$engine] += [double]$r.Decode
-                $lastByEngine[$engine] = $r
                 Write-Output ("  round {0} {1,-10} {2,7:F2} tok/s" -f ($round + 1), $engine, $r.Decode)
             } else {
                 Write-Output ("  round {0} {1,-10} {2}: {3}" -f ($round + 1), $engine, $r.Status, $r.Error)
-                $lastByEngine[$engine] = $r
+                if ($round -eq 0) { $failed[$engine] = $true }
             }
         }
     }
@@ -293,8 +300,11 @@ foreach ($model in $defaultModels) {
             $max = ($vals | Measure-Object -Maximum).Maximum
         }
         $last = $lastByEngine[$engine]
+        $status = 'failed'
+        if ($vals.Count -gt 0) { $status = 'ok' }
+        elseif ($null -ne $last -and $last.Status -eq 'unsupported') { $status = 'unsupported' }
         $summaryRows.Add([pscustomobject]@{
-            Model = $model.Name; Engine = $engine; Status = if ($vals.Count -gt 0) { 'ok' } else { 'failed' };
+            Model = $model.Name; Engine = $engine; Status = $status;
             MedianTokS = $median; MinTokS = $min; MaxTokS = $max; Runs = $vals.Count;
             LoadMs = if ($null -ne $last) { $last.LoadMs } else { $null };
             PrefillTokS = if ($null -ne $last) { $last.PrefillTokS } else { $null };
@@ -317,6 +327,7 @@ $md.Add('')
 $md.Add(('- Host: {0} logical cores, {1}' -f $Threads, [Environment]::OSVersion.VersionString))
 $md.Add(('- Prompt: `{0}`' -f $Prompt))
 $md.Add(('- Warmup {0}, measure {1}, reps {2}, threads {3}, CPU only' -f $WarmupTokens, $MeasureTokens, $Reps, $Threads))
+$md.Add('- Warmup applies to SharpMind; llama-bench uses its built-in warmup, dotLLM reports its own decode timing')
 $md.Add('- Config: SharpMind full resident + f32 KV; llama.cpp `llama-bench` default f16 KV, 0 GPU layers; dotLLM f32 KV')
 if ($gitSha) { $md.Add(('- SharpMind git: `{0}`' -f $gitSha)) }
 $md.Add('')
