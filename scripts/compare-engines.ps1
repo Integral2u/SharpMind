@@ -7,6 +7,7 @@ param(
     [string[]]$Engines = @('SharpMind', 'llama.cpp', 'dotLLM'),
     [string[]]$Models = @(),
     [switch]$Extended,
+    [switch]$Coverage,
     [string]$ModelsDir = 'C:\Users\tarra\SharpMind\Models',
     [string]$Prompt = 'The capital of France is',
     [int]$Threads = 4,
@@ -34,8 +35,9 @@ if ([string]::IsNullOrWhiteSpace($OutputDir)) {
 }
 if (-not (Test-Path $OutputDir)) { New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null }
 
-# Fair suite: models all three engines can load (Llama, Qwen2/2.5/3, DeepSeek, Phi).
-$defaultModels = @(
+# Fair suite: every model here must load in all requested engines. Models that
+# not every engine supports live in the coverage list and are never ranked.
+$fairModels = @(
     @{ Name = 'SmolLM2-135M-Q4_K_M'; File = 'SmolLM2-135M-Instruct.Q4_K_M.gguf' },
     @{ Name = 'qwen2-0.5B-Q4_K_M'; File = 'qwen2-0_5b-instruct-q4_k_m.gguf' },
     @{ Name = 'qwen2-0.5B-Q8_0'; File = 'qwen2-0_5b-instruct-q8_0.gguf' },
@@ -45,21 +47,33 @@ $defaultModels = @(
     @{ Name = 'Llama-3.2-1B-Q4_K_M'; File = 'Llama-3.2-1B-Instruct-Q4_K_M.gguf' },
     @{ Name = 'Llama-3.2-1B-Q8_0'; File = 'Llama-3.2-1B-Instruct-Q8_0.gguf' },
     @{ Name = 'DeepSeek-R1-1.5B-Q8_0'; File = 'DeepSeek-R1-Distill-Qwen-1.5B-Q8_0.gguf' },
-    @{ Name = 'Phi-3-mini-Q4'; File = 'Phi-3-mini-4k-instruct-q4.gguf' }
+    @{ Name = 'Phi-3-mini-Q4'; File = 'Phi-3-mini-4k-instruct-q4.gguf' },
+    @{ Name = 'Qwen2.5-1.5B-Q8_0'; File = 'qwen2.5-1.5b-instruct-q8_0.gguf' },
+    @{ Name = 'Qwen2.5-1.5B-F16'; File = 'Qwen2.5-1.5B-Instruct-f16.gguf' },
+    @{ Name = 'Qwen2.5-3B-Q4_K_M'; File = 'qwen2.5-3b-instruct-q4_k_m.gguf' }
 )
-if ($Extended) {
-    $defaultModels += @{ Name = 'Qwen2.5-1.5B-F16'; File = 'Qwen2.5-1.5B-Instruct-f16.gguf' }
-    $defaultModels += @{ Name = 'gemma-3-270m-Q8_0'; File = 'gemma-3-270m-it-Q8_0.gguf' }
-    $defaultModels += @{ Name = 'Qwen3.5-2B-Q4_K_M'; File = 'Qwen3.5-2B-Q4_K_M.gguf' }
-    $defaultModels += @{ Name = 'Ministral-3B-Q8_0'; File = 'Ministral-3-3B-Instruct-2512-Q8_0.gguf' }
-}
+$extendedModels = @(
+    @{ Name = 'Qwen2.5-Coder-3B-Q4_K_M'; File = 'qwen2.5-coder-3b-instruct-q4_k_m.gguf' },
+    @{ Name = 'Qwen3-0.6B-Q4_K_M'; File = 'Qwen3-0.6B-Q4_K_M.gguf' },
+    @{ Name = 'Ministral-3B-Q8_0'; File = 'Ministral-3-3B-Instruct-2512-Q8_0.gguf' }
+)
+# Not supported by dotLLM; run only for engine-coverage reporting (-Coverage).
+$coverageModels = @(
+    @{ Name = 'gemma-3-270m-Q8_0'; File = 'gemma-3-270m-it-Q8_0.gguf'; CoverageOnly = $true },
+    @{ Name = 'Qwen3.5-2B-Q4_K_M'; File = 'Qwen3.5-2B-Q4_K_M.gguf'; CoverageOnly = $true }
+)
+
+$defaultModels = @($fairModels)
+if ($Extended) { $defaultModels += $extendedModels }
+if ($Coverage) { $defaultModels += $coverageModels }
 if ($Models.Count -gt 0) {
+    $allKnown = @($fairModels) + @($extendedModels) + @($coverageModels)
     $selected = @()
     foreach ($item in $Models) {
         foreach ($rawName in $item.Split(',')) {
             $m = $rawName.Trim()
             if ($m.Length -eq 0) { continue }
-            $found = $defaultModels | Where-Object { $_.Name -eq $m -or $_.File -eq $m } | Select-Object -First 1
+            $found = $allKnown | Where-Object { $_.Name -eq $m -or $_.File -eq $m } | Select-Object -First 1
             if ($null -eq $found) {
                 $file = $m
                 if (-not (Test-Path (Join-Path $ModelsDir $file)) -and (Test-Path (Join-Path $ModelsDir ($file + '.gguf')))) {
@@ -291,6 +305,13 @@ foreach ($model in $defaultModels) {
         }
     }
 
+    $allEnginesOk = $true
+    foreach ($engine in $available) {
+        if ($valuesByEngine[$engine].Count -eq 0) { $allEnginesOk = $false }
+    }
+    $isCoverageOnly = ($model.ContainsKey('CoverageOnly') -and $model.CoverageOnly)
+    $comparable = ($allEnginesOk -and -not $isCoverageOnly)
+
     foreach ($engine in $available) {
         $vals = [double[]]@($valuesByEngine[$engine])
         $median = Get-Median $vals
@@ -303,8 +324,9 @@ foreach ($model in $defaultModels) {
         $status = 'failed'
         if ($vals.Count -gt 0) { $status = 'ok' }
         elseif ($null -ne $last -and $last.Status -eq 'unsupported') { $status = 'unsupported' }
+        elseif ($null -ne $last -and $last.Status -eq 'empty') { $status = 'empty' }
         $summaryRows.Add([pscustomobject]@{
-            Model = $model.Name; Engine = $engine; Status = $status;
+            Model = $model.Name; Engine = $engine; Status = $status; Comparable = $comparable;
             MedianTokS = $median; MinTokS = $min; MaxTokS = $max; Runs = $vals.Count;
             LoadMs = if ($null -ne $last) { $last.LoadMs } else { $null };
             PrefillTokS = if ($null -ne $last) { $last.PrefillTokS } else { $null };
@@ -318,8 +340,49 @@ $rawCsv = Join-Path $OutputDir 'raw.csv'
 $summaryCsv = Join-Path $OutputDir 'summary.csv'
 $markdownPath = Join-Path $OutputDir 'summary.md'
 $rawRows | Export-Csv -Path $rawCsv -NoTypeInformation
-$summaryRows | Select-Object Model,Engine,Status,MedianTokS,MinTokS,MaxTokS,Runs,LoadMs,PrefillTokS,Error,Text |
+$summaryRows | Select-Object Model,Engine,Status,Comparable,MedianTokS,MinTokS,MaxTokS,Runs,LoadMs,PrefillTokS,Error,Text |
     Export-Csv -Path $summaryCsv -NoTypeInformation
+
+function Add-ComparisonTable {
+    param(
+        [System.Collections.Generic.List[string]]$Lines,
+        [object[]]$ModelsToWrite,
+        [bool]$WithRatios
+    )
+    if ($WithRatios) {
+        $Lines.Add('| Model | Engine | Status | Decode tok/s (median) | Range | vs llama.cpp | Runs |')
+        $Lines.Add('|---|---|---|---:|---|---:|---:|')
+    } else {
+        $Lines.Add('| Model | Engine | Status | Decode tok/s (median) | Range / reason | Runs |')
+        $Lines.Add('|---|---|---|---:|---|---:|')
+    }
+    foreach ($model in $ModelsToWrite) {
+        $rows = @($summaryRows | Where-Object { $_.Model -eq $model.Name })
+        if ($rows.Count -eq 0) { continue }
+        $llama = $rows | Where-Object { $_.Engine -eq 'llama.cpp' -and $null -ne $_.MedianTokS -and $_.MedianTokS -gt 0 } | Select-Object -First 1
+        foreach ($row in $rows) {
+            $medianText = '-'
+            $rangeText = $row.Error
+            $ratioText = ''
+            if ($null -ne $row.MedianTokS) {
+                $medianText = ('{0:F2}' -f [double]$row.MedianTokS)
+                $rangeText = ('{0:F2} - {1:F2}' -f [double]$row.MinTokS, [double]$row.MaxTokS)
+                if ($WithRatios) {
+                    if ($null -ne $llama -and $row.Engine -ne 'llama.cpp') {
+                        $ratioText = ('{0:P0}' -f ([double]$row.MedianTokS / [double]$llama.MedianTokS))
+                    } elseif ($row.Engine -eq 'llama.cpp') {
+                        $ratioText = '100%'
+                    }
+                }
+            }
+            if ($WithRatios) {
+                $Lines.Add(('| {0} | {1} | {2} | {3} | {4} | {5} | {6} |' -f $model.Name, $row.Engine, $row.Status, $medianText, $rangeText, $ratioText, $row.Runs))
+            } else {
+                $Lines.Add(('| {0} | {1} | {2} | {3} | {4} | {5} |' -f $model.Name, $row.Engine, $row.Status, $medianText, $rangeText, $row.Runs))
+            }
+        }
+    }
+}
 
 $md = New-Object System.Collections.Generic.List[string]
 $md.Add('# Engine comparison')
@@ -331,31 +394,29 @@ $md.Add('- Warmup applies to SharpMind; llama-bench uses its built-in warmup, do
 $md.Add('- Config: SharpMind full resident + f32 KV; llama.cpp `llama-bench` default f16 KV, 0 GPU layers; dotLLM f32 KV')
 if ($gitSha) { $md.Add(('- SharpMind git: `{0}`' -f $gitSha)) }
 $md.Add('')
-$md.Add('| Model | Engine | Status | Decode tok/s (median) | Range | vs llama.cpp | Runs |')
-$md.Add('|---|---|---|---:|---|---:|---:|')
 
+$fairModelsRun = @()
+$otherModelsRun = @()
 foreach ($model in $defaultModels) {
     $rows = @($summaryRows | Where-Object { $_.Model -eq $model.Name })
     if ($rows.Count -eq 0) { continue }
-    $llama = $rows | Where-Object { $_.Engine -eq 'llama.cpp' -and $_.MedianTokS -gt 0 } | Select-Object -First 1
-    foreach ($row in $rows) {
-        $medianText = ''
-        $rangeText = ''
-        $ratioText = ''
-        if ($null -ne $row.MedianTokS) {
-            $medianText = ('{0:F2}' -f [double]$row.MedianTokS)
-            $rangeText = ('{0:F2} - {1:F2}' -f [double]$row.MinTokS, [double]$row.MaxTokS)
-            if ($null -ne $llama -and $row.Engine -ne 'llama.cpp') {
-                $ratioText = ('{0:P0}' -f ([double]$row.MedianTokS / [double]$llama.MedianTokS))
-            } elseif ($row.Engine -eq 'llama.cpp') {
-                $ratioText = '100%'
-            }
-        } else {
-            $medianText = '-'
-            $rangeText = $row.Error
-        }
-        $md.Add(('| {0} | {1} | {2} | {3} | {4} | {5} | {6} |' -f $model.Name, $row.Engine, $row.Status, $medianText, $rangeText, $ratioText, $row.Runs))
-    }
+    $isFair = $true
+    foreach ($row in $rows) { if (-not $row.Comparable) { $isFair = $false } }
+    if ($isFair) { $fairModelsRun += $model } else { $otherModelsRun += $model }
+}
+
+$md.Add('## Fair comparison (all requested engines loaded)')
+$md.Add('')
+if ($fairModelsRun.Count -eq 0) {
+    $md.Add('_No models were comparable across every engine._')
+} else {
+    Add-ComparisonTable -Lines $md -ModelsToWrite $fairModelsRun -WithRatios $true
+}
+if ($otherModelsRun.Count -gt 0) {
+    $md.Add('')
+    $md.Add('## Coverage / not comparable (excluded from fair ratios)')
+    $md.Add('')
+    Add-ComparisonTable -Lines $md -ModelsToWrite $otherModelsRun -WithRatios $false
 }
 
 $md | Set-Content -Path $markdownPath -Encoding UTF8
