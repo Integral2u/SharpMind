@@ -210,6 +210,7 @@ public sealed class DeltaNetLayer : IDisposable
         using var zOwner = z;
         using var betaProjected = _wbeta.Forward(x, workspace);
         using var alphaProjected = _walpha.Forward(x, workspace);
+        var tDeltaNet = DecodeProfiler.Begin();
 
         int hidden = _config.HiddenDim;
         int keyDim = _config.SsmKeyDim;
@@ -381,6 +382,7 @@ public sealed class DeltaNetLayer : IDisposable
         }
 
         deltaCache?.Advance(seq);
+        DecodeProfiler.Mark(DecodeStage.DeltaNet, tDeltaNet);
         try
         {
             return _wout.Forward(output, workspace);

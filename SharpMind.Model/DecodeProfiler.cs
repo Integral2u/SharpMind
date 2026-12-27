@@ -48,6 +48,9 @@ public enum DecodeStage
     FfnBranch,
     /// <summary>Residual additions inside one block (x += branch output).</summary>
     Residual,
+    /// <summary>The Gated DeltaNet recurrence inside <c>DeltaNetLayer</c> (convolution,
+    /// state update and output gating); its projections are counted under Matmul.</summary>
+    DeltaNet,
 }
 
 /// <summary>One stage's accumulated cost across the profiled window.</summary>

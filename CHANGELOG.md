@@ -50,6 +50,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the stack instead of renting `ArrayPool`. Helps Q4_0, Q2_K, Q3_K and IQ-format
   models; the `Q8_0WideWeights.UsePairKernelForLargeOutput` diagnostic A/B knob
   was measured slower on the Q8_0 vocabulary head and stays off by default.
+- **DeltaNet recurrence profiling** - `DecodeStage.DeltaNet` now separates the
+  Gated DeltaNet conv/state/gating recurrence from its projections in
+  `DecodeProfiler`/`GgufSmokeProbe stages`. On `Qwen3.5-2B Q4_K_M` the
+  recurrence measured ~6.6% of decode (~21 ms/token), with matmuls still ~61%;
+  parallelising the 16 value heads gave no measurable gain and was not kept.
 
 ### Fixed
 
