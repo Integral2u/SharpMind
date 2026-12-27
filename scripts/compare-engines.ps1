@@ -1,0 +1,356 @@
+#!/usr/bin/env powershell
+# Compares SharpMind, llama.cpp and dotLLM on the same local GGUF model files.
+# The decode window is greedy, CPU-only and thread-capped; runs are interleaved
+# and rotated across engines so host/thermal drift does not favour one engine.
+
+param(
+    [string[]]$Engines = @('SharpMind', 'llama.cpp', 'dotLLM'),
+    [string[]]$Models = @(),
+    [switch]$Extended,
+    [string]$ModelsDir = 'C:\Users\tarra\SharpMind\Models',
+    [string]$Prompt = 'What is the capital of France?',
+    [int]$Threads = 4,
+    [int]$WarmupTokens = 16,
+    [int]$MeasureTokens = 64,
+    [int]$Reps = 3,
+    [string]$SharpMindProbe = '',
+    [string]$LlamaBench = 'C:\llama\llama-bench.exe',
+    [string]$DotLlm = '',
+    [string]$OutputDir = ''
+)
+
+$ErrorActionPreference = 'Stop'
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($SharpMindProbe)) {
+    $SharpMindProbe = Join-Path $repoRoot 'tools\GgufSmokeProbe\bin\Release\net10.0\GgufSmokeProbe.dll'
+}
+if ([string]::IsNullOrWhiteSpace($DotLlm)) {
+    $DotLlm = Join-Path $env:USERPROFILE '.dotnet\tools\dotllm.exe'
+}
+if ([string]::IsNullOrWhiteSpace($OutputDir)) {
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $OutputDir = Join-Path $repoRoot ('artifacts\engine-compare\' + $stamp)
+}
+if (-not (Test-Path $OutputDir)) { New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null }
+
+$defaultModels = @(
+    @{ Name = 'qwen2-0.5B-Q8_0'; File = 'qwen2-0_5b-instruct-q8_0.gguf' },
+    @{ Name = 'Llama-3.2-1B-Q8_0'; File = 'Llama-3.2-1B-Instruct-Q8_0.gguf' },
+    @{ Name = 'Llama-3.2-1B-Q4_K_M'; File = 'Llama-3.2-1B-Instruct-Q4_K_M.gguf' },
+    @{ Name = 'gemma-3-270m-Q8_0'; File = 'gemma-3-270m-it-Q8_0.gguf' }
+)
+if ($Extended) {
+    $defaultModels += @{ Name = 'Qwen3.5-2B-Q4_K_M'; File = 'Qwen3.5-2B-Q4_K_M.gguf' }
+}
+if ($Models.Count -gt 0) {
+    $selected = @()
+    foreach ($m in $Models) {
+        $found = $defaultModels | Where-Object { $_.Name -eq $m -or $_.File -eq $m } | Select-Object -First 1
+        if ($null -eq $found) {
+            $file = $m
+            if (-not (Test-Path (Join-Path $ModelsDir $file)) -and (Test-Path (Join-Path $ModelsDir ($file + '.gguf')))) {
+                $file = $file + '.gguf'
+            }
+            $selected += @{ Name = [IO.Path]::GetFileNameWithoutExtension($m); File = $file }
+        } else {
+            $selected += $found
+        }
+    }
+    $defaultModels = $selected
+}
+
+function Invoke-Tool {
+    param(
+        [string]$Exe,
+        [string[]]$Arguments,
+        [string]$WorkingDirectory = $repoRoot
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Exe
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $psi.WorkingDirectory = $WorkingDirectory
+    $quoted = @()
+    foreach ($a in $Arguments) {
+        if ($a -match '[\s"]') {
+            $quoted += ('"' + ($a -replace '"', '\"') + '"')
+        } else {
+            $quoted += $a
+        }
+    }
+    $psi.Arguments = ($quoted -join ' ')
+    $p = New-Object System.Diagnostics.Process
+    $p.StartInfo = $psi
+    [void]$p.Start()
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    $errTask = $p.StandardError.ReadToEndAsync()
+    $p.WaitForExit()
+    $stdout = $outTask.Result
+    $stderr = $errTask.Result
+    return @{ ExitCode = $p.ExitCode; Stdout = $stdout; Stderr = $stderr }
+}
+
+function Remove-Ansi {
+    param([string]$Text)
+    if ($null -eq $Text) { return '' }
+    $esc = [char]27
+    return ($Text -replace ([regex]::Escape([string]$esc) + '\[[0-9;]*[A-Za-z]'), '')
+}
+
+function Get-FirstErrorLine {
+    param([string]$Stdout, [string]$Stderr)
+    $combined = Remove-Ansi ($Stdout + "`n" + $Stderr)
+    foreach ($line in ($combined -split "`r?`n")) {
+        $t = $line.Trim()
+        if ($t.Length -eq 0) { continue }
+        if ($t -match '^(Error:|error:|Unsupported|UNSUPPORTED|Failed|FAILED|unknown|invalid)') {
+            return $t
+        }
+    }
+    foreach ($line in ($combined -split "`r?`n")) {
+        $t = $line.Trim()
+        if ($t.Length -gt 0) { return $t }
+    }
+    return 'no output'
+}
+
+function Run-SharpMind {
+    param([string]$ModelPath, [int]$Warmup, [int]$Measure)
+    $res = Invoke-Tool -Exe 'dotnet' -Arguments @(
+        $SharpMindProbe, 'bench', $ModelPath, $Prompt,
+        $Warmup.ToString(), $Measure.ToString(), 'full', 'resident', 'reps=1', 'ids'
+    )
+    $text = $res.Stdout
+    $status = 'ok'
+    $errorText = ''
+    if ($res.ExitCode -ne 0 -or $text -match 'UNSUPPORTED|FAILED') {
+        $status = if ($text -match 'UNSUPPORTED') { 'unsupported' } else { 'failed' }
+        $errorText = Get-FirstErrorLine $res.Stdout $res.Stderr
+        return [pscustomobject]@{ Engine = 'SharpMind'; Status = $status; Decode = $null; Text = ''; Error = $errorText; LoadMs = $null; PrefillTokS = $null }
+    }
+    $decode = $null
+    $m = [regex]::Match($text, 'BENCH median\s+([0-9.]+)\s+tok/s')
+    if ($m.Success) { $decode = [double]::Parse($m.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture) }
+    $out = ''
+    $mo = [regex]::Match($text, '(?m)^OUT:\s*(.*)$')
+    if ($mo.Success) { $out = $mo.Groups[1].Value.Trim() }
+    return [pscustomobject]@{ Engine = 'SharpMind'; Status = $status; Decode = $decode; Text = $out; Error = $errorText; LoadMs = $null; PrefillTokS = $null }
+}
+
+function Run-LlamaCpp {
+    param([string]$ModelPath, [int]$Warmup, [int]$Measure)
+    $res = Invoke-Tool -Exe $LlamaBench -Arguments @(
+        '-m', $ModelPath, '-p', '0', '-n', $Measure.ToString(),
+        '-r', '1', '-t', $Threads.ToString(), '-ngl', '0', '-o', 'json'
+    )
+    if ($res.ExitCode -ne 0) {
+        $err = Get-FirstErrorLine $res.Stdout $res.Stderr
+        $status = if ($err -match 'unsupported|architecture') { 'unsupported' } else { 'failed' }
+        return [pscustomobject]@{ Engine = 'llama.cpp'; Status = $status; Decode = $null; Text = ''; Error = $err; LoadMs = $null; PrefillTokS = $null }
+    }
+    $jsonStart = $res.Stdout.IndexOf('[')
+    if ($jsonStart -lt 0 -or $jsonStart -ge ($res.Stdout.Length - 1)) {
+        $jsonStart = $res.Stdout.IndexOf('{')
+    }
+    if ($jsonStart -lt 0) {
+        return [pscustomobject]@{ Engine = 'llama.cpp'; Status = 'failed'; Decode = $null; Text = ''; Error = (Get-FirstErrorLine $res.Stdout $res.Stderr); LoadMs = $null; PrefillTokS = $null }
+    }
+    $json = $res.Stdout.Substring($jsonStart)
+    try {
+        $parsed = $json | ConvertFrom-Json
+        $rows = @($parsed)
+        $row = $rows | Where-Object { $_.n_prompt -eq 0 -and $_.n_gen -eq $Measure } | Select-Object -First 1
+        if ($null -eq $row) { $row = $rows[-1] }
+        $decode = [double]$row.avg_ts
+        return [pscustomobject]@{ Engine = 'llama.cpp'; Status = 'ok'; Decode = $decode; Text = ''; Error = ''; LoadMs = $null; PrefillTokS = $null }
+    } catch {
+        return [pscustomobject]@{ Engine = 'llama.cpp'; Status = 'failed'; Decode = $null; Text = ''; Error = ('JSON parse failed: ' + $_.Exception.Message); LoadMs = $null; PrefillTokS = $null }
+    }
+}
+
+function Run-DotLlm {
+    param([string]$ModelPath, [int]$Warmup, [int]$Measure)
+    $res = Invoke-Tool -Exe $DotLlm -Arguments @(
+        'run', $ModelPath, '-p', $Prompt, '-n', $Measure.ToString(),
+        '-t', '0', '--repeat-penalty', '1', '--threads', $Threads.ToString(),
+        '--device', 'cpu', '--cache-type-k', 'f32', '--cache-type-v', 'f32', '--json'
+    )
+    $raw = Remove-Ansi $res.Stdout
+    if ($res.ExitCode -ne 0 -or $raw -notmatch '\{') {
+        $err = Get-FirstErrorLine $res.Stdout $res.Stderr
+        $status = if ($err -match 'Unsupported GGUF architecture|architecture') { 'unsupported' } else { 'failed' }
+        return [pscustomobject]@{ Engine = 'dotLLM'; Status = $status; Decode = $null; Text = ''; Error = $err; LoadMs = $null; PrefillTokS = $null }
+    }
+    $start = $raw.IndexOf('{')
+    try {
+        $parsed = $raw.Substring($start) | ConvertFrom-Json
+        $decode = $null
+        $load = $null
+        $prefill = $null
+        if ($null -ne $parsed.timings) {
+            if ($null -ne $parsed.timings.decode_tok_s) { $decode = [double]$parsed.timings.decode_tok_s }
+            if ($null -ne $parsed.timings.load_ms) { $load = [double]$parsed.timings.load_ms }
+            if ($null -ne $parsed.timings.prefill_tok_s) { $prefill = [double]$parsed.timings.prefill_tok_s }
+        }
+        $text = ''
+        if ($null -ne $parsed.text) { $text = [string]$parsed.text }
+        return [pscustomobject]@{ Engine = 'dotLLM'; Status = 'ok'; Decode = $decode; Text = $text; Error = ''; LoadMs = $load; PrefillTokS = $prefill }
+    } catch {
+        return [pscustomobject]@{ Engine = 'dotLLM'; Status = 'failed'; Decode = $null; Text = ''; Error = ('JSON parse failed: ' + $_.Exception.Message); LoadMs = $null; PrefillTokS = $null }
+    }
+}
+
+function Invoke-Engine {
+    param([string]$Engine, [string]$ModelPath, [int]$Warmup, [int]$Measure)
+    switch ($Engine) {
+        'SharpMind' { return Run-SharpMind -ModelPath $ModelPath -Warmup $Warmup -Measure $Measure }
+        'llama.cpp' { return Run-LlamaCpp -ModelPath $ModelPath -Warmup $Warmup -Measure $Measure }
+        'dotLLM' { return Run-DotLlm -ModelPath $ModelPath -Warmup $Warmup -Measure $Measure }
+        default { throw "Unknown engine '$Engine'" }
+    }
+}
+
+function Get-Median {
+    param([double[]]$Values)
+    if ($null -eq $Values -or $Values.Count -eq 0) { return $null }
+    $sorted = @($Values | Sort-Object)
+    $n = $sorted.Count
+    if ($n % 2 -eq 1) { return [double]$sorted[($n - 1) / 2] }
+    return ([double]$sorted[$n / 2 - 1] + [double]$sorted[$n / 2]) / 2.0
+}
+
+Write-Output ("=== Engine comparison ===")
+Write-Output ("Host: {0} cores, {1}" -f $Threads, [Environment]::OSVersion.VersionString)
+Write-Output ("Prompt: {0}" -f $Prompt)
+Write-Output ("Warmup={0} measure={1} reps={2} threads={3}" -f $WarmupTokens, $MeasureTokens, $Reps, $Threads)
+$gitSha = ''
+try { $gitSha = (& git -C $repoRoot rev-parse --short HEAD 2>$null) } catch { }
+if ($gitSha) { Write-Output ("SharpMind git: {0}" -f $gitSha) }
+if (Test-Path $LlamaBench) { Write-Output ("llama.cpp: {0}" -f $LlamaBench) }
+if (Test-Path $DotLlm) { Write-Output ("dotLLM: {0}" -f $DotLlm) }
+Write-Output ("Output: {0}" -f $OutputDir)
+
+$rawRows = New-Object System.Collections.Generic.List[object]
+$summaryRows = New-Object System.Collections.Generic.List[object]
+
+foreach ($model in $defaultModels) {
+    $modelPath = Join-Path $ModelsDir $model.File
+    if (-not (Test-Path $modelPath)) {
+        Write-Output ("SKIP {0}: file not found: {1}" -f $model.Name, $modelPath)
+        continue
+    }
+    $fileInfo = Get-Item $modelPath
+    Write-Output ("`n--- {0} ({1:N2} GB) ---" -f $model.Name, ($fileInfo.Length / 1GB))
+
+    $available = @()
+    foreach ($engine in $Engines) {
+        $warm = Invoke-Engine -Engine $engine -ModelPath $modelPath -Warmup $WarmupTokens -Measure 4
+        if ($warm.Status -ne 'ok') {
+            Write-Output ("  {0,-10} {1}: {2}" -f $engine, $warm.Status, $warm.Error)
+            $summaryRows.Add([pscustomobject]@{
+                Model = $model.Name; Engine = $engine; Status = $warm.Status;
+                MedianTokS = $null; MinTokS = $null; MaxTokS = $null; Runs = 0;
+                LoadMs = $warm.LoadMs; PrefillTokS = $warm.PrefillTokS; Error = $warm.Error; Text = ''
+            })
+            continue
+        }
+        $available += $engine
+    }
+
+    $valuesByEngine = @{}
+    $lastByEngine = @{}
+    foreach ($engine in $available) { $valuesByEngine[$engine] = @(); $lastByEngine[$engine] = $null }
+
+    for ($round = 0; $round -lt $Reps; $round++) {
+        for ($i = 0; $i -lt $available.Count; $i++) {
+            $engine = $available[($i + $round) % $available.Count]
+            $r = Invoke-Engine -Engine $engine -ModelPath $modelPath -Warmup $WarmupTokens -Measure $MeasureTokens
+            $rawRows.Add([pscustomobject]@{
+                Model = $model.Name; Engine = $engine; Round = $round + 1; Status = $r.Status;
+                DecodeTokS = $r.Decode; LoadMs = $r.LoadMs; PrefillTokS = $r.PrefillTokS;
+                Error = $r.Error; Text = $r.Text
+            })
+            if ($r.Status -eq 'ok' -and $null -ne $r.Decode) {
+                $valuesByEngine[$engine] += [double]$r.Decode
+                $lastByEngine[$engine] = $r
+                Write-Output ("  round {0} {1,-10} {2,7:F2} tok/s" -f ($round + 1), $engine, $r.Decode)
+            } else {
+                Write-Output ("  round {0} {1,-10} {2}: {3}" -f ($round + 1), $engine, $r.Status, $r.Error)
+                $lastByEngine[$engine] = $r
+            }
+        }
+    }
+
+    foreach ($engine in $available) {
+        $vals = [double[]]@($valuesByEngine[$engine])
+        $median = Get-Median $vals
+        $min = $null; $max = $null
+        if ($vals.Count -gt 0) {
+            $min = ($vals | Measure-Object -Minimum).Minimum
+            $max = ($vals | Measure-Object -Maximum).Maximum
+        }
+        $last = $lastByEngine[$engine]
+        $summaryRows.Add([pscustomobject]@{
+            Model = $model.Name; Engine = $engine; Status = if ($vals.Count -gt 0) { 'ok' } else { 'failed' };
+            MedianTokS = $median; MinTokS = $min; MaxTokS = $max; Runs = $vals.Count;
+            LoadMs = if ($null -ne $last) { $last.LoadMs } else { $null };
+            PrefillTokS = if ($null -ne $last) { $last.PrefillTokS } else { $null };
+            Error = if ($null -ne $last) { $last.Error } else { '' };
+            Text = if ($null -ne $last) { $last.Text } else { '' }
+        })
+    }
+}
+
+$rawCsv = Join-Path $OutputDir 'raw.csv'
+$summaryCsv = Join-Path $OutputDir 'summary.csv'
+$markdownPath = Join-Path $OutputDir 'summary.md'
+$rawRows | Export-Csv -Path $rawCsv -NoTypeInformation
+$summaryRows | Select-Object Model,Engine,Status,MedianTokS,MinTokS,MaxTokS,Runs,LoadMs,PrefillTokS,Error,Text |
+    Export-Csv -Path $summaryCsv -NoTypeInformation
+
+$md = New-Object System.Collections.Generic.List[string]
+$md.Add('# Engine comparison')
+$md.Add('')
+$md.Add(('- Host: {0} logical cores, {1}' -f $Threads, [Environment]::OSVersion.VersionString))
+$md.Add(('- Prompt: `{0}`' -f $Prompt))
+$md.Add(('- Warmup {0}, measure {1}, reps {2}, threads {3}, CPU only' -f $WarmupTokens, $MeasureTokens, $Reps, $Threads))
+$md.Add('- Config: SharpMind full resident + f32 KV; llama.cpp `llama-bench` default f16 KV, 0 GPU layers; dotLLM f32 KV')
+if ($gitSha) { $md.Add(('- SharpMind git: `{0}`' -f $gitSha)) }
+$md.Add('')
+$md.Add('| Model | Engine | Status | Decode tok/s (median) | Range | vs llama.cpp | Runs |')
+$md.Add('|---|---|---|---:|---|---:|---:|')
+
+foreach ($model in $defaultModels) {
+    $rows = @($summaryRows | Where-Object { $_.Model -eq $model.Name })
+    if ($rows.Count -eq 0) { continue }
+    $llama = $rows | Where-Object { $_.Engine -eq 'llama.cpp' -and $_.MedianTokS -gt 0 } | Select-Object -First 1
+    foreach ($row in $rows) {
+        $medianText = ''
+        $rangeText = ''
+        $ratioText = ''
+        if ($null -ne $row.MedianTokS) {
+            $medianText = ('{0:F2}' -f [double]$row.MedianTokS)
+            $rangeText = ('{0:F2} - {1:F2}' -f [double]$row.MinTokS, [double]$row.MaxTokS)
+            if ($null -ne $llama -and $row.Engine -ne 'llama.cpp') {
+                $ratioText = ('{0:P0}' -f ([double]$row.MedianTokS / [double]$llama.MedianTokS))
+            } elseif ($row.Engine -eq 'llama.cpp') {
+                $ratioText = '100%'
+            }
+        } else {
+            $medianText = '-'
+            $rangeText = $row.Error
+        }
+        $md.Add(('| {0} | {1} | {2} | {3} | {4} | {5} | {6} |' -f $model.Name, $row.Engine, $row.Status, $medianText, $rangeText, $ratioText, $row.Runs))
+    }
+}
+
+$md | Set-Content -Path $markdownPath -Encoding UTF8
+Write-Output ''
+$md | ForEach-Object { Write-Output $_ }
+Write-Output ''
+Write-Output ("Saved raw: {0}" -f $rawCsv)
+Write-Output ("Saved summary: {0}" -f $summaryCsv)
+Write-Output ("Saved markdown: {0}" -f $markdownPath)
