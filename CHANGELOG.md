@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **CPU decode: fused Q/K/V wide projection and low-allocation parallel dispatch** -
+  `AttentionLayer` now runs the attention input's Q/K/V projections in one fused
+  wide matmul (`FusedQkvWide`), quantizing the activation row once and issuing
+  one parallel dispatch across the three layouts (Q8_0, Q4_K, Q6_K and
+  WideByte) instead of three separate calls. Decode-hot wide matmuls and the
+  generic `DecodeParallel` path now use a small persistent worker pool
+  (`ParallelWork`) instead of allocating `Parallel.For` state per projection.
+  On Qwen2-0.5B Q8_0, `GgufSmokeProbe` decode allocation fell from ~386 KB/token
+  to ~95 KB/token (gen0 collections 12 -> 3 per 64 tokens) and the `stages`
+  matmul call count fell from 144 to 96 per token, with identical greedy output.
+  GPU paths are unchanged.
+
 ### Fixed
 
 - **Training loop safety** - `TrainLoop` rejects a non-finite loss or gradient

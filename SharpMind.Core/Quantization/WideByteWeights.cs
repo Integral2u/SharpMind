@@ -1,6 +1,7 @@
 using JigSawDotNet;
 using System.Buffers;
 using System.Runtime.CompilerServices;
+using SharpMind.Core.Threading;
 using System.Runtime.InteropServices;
 
 namespace SharpMind.Core.Quantization;
@@ -55,6 +56,12 @@ public sealed unsafe class WideByteWeights : IDisposable
     public int InFeatures { get; }
     public int OutFeatures { get; }
     public QuantDType Dtype { get; }
+
+    internal int GroupCount => _groups;
+
+    internal void RunGroupsRange(int from, int to, sbyte* q, float* d32, int* s16, int* s32,
+        float* output, int m, int n)
+        => Dispatch(from, to, q, d32, s16, s32, output, m, n);
 
     public static bool IsSupported(QuantDType dtype) => Describe(dtype, out _, out _, out _, out _);
 
@@ -642,7 +649,7 @@ public sealed unsafe class WideByteWeights : IDisposable
                 {
                     long pin = (long)input, pq = (long)q, pd = (long)d32,
                         p16 = (long)s16, p32 = (long)s32;
-                    Parallel.For(0, m, row =>
+                    ParallelWork.For(0, m, row =>
                         QuantizeRow((float*)pin + (long)row * k, k,
                             (sbyte*)pq + (long)row * k,
                             (float*)pd + (long)row * blocks32,
@@ -672,7 +679,7 @@ public sealed unsafe class WideByteWeights : IDisposable
                     long pw = (long)_p, pq = (long)q, pd = (long)d32,
                         po = (long)output;
                     long p16 = (long)s16, p32 = (long)s32;
-                    Parallel.For(0, chunks, c =>
+                    ParallelWork.For(0, chunks, c =>
                         Dispatch((byte*)pw, c * perChunk,
                             Math.Min(_groups, (c + 1) * perChunk),
                             (sbyte*)pq, (float*)pd, (int*)p16, (int*)p32,
@@ -694,7 +701,7 @@ public sealed unsafe class WideByteWeights : IDisposable
         int* s32, float* output, int m, int n)
         => _matMul(data, from, to, _blocks, _subBlocks, q, d32, s16, s32, output, m, n);
 
-    private static void QuantizeRow(float* x, int inFeatures, sbyte* q, float* d32,
+    internal static void QuantizeRow(float* x, int inFeatures, sbyte* q, float* d32,
         int* s16, int* s32)
     {
         int blocks32 = inFeatures / 32;

@@ -485,6 +485,132 @@ public abstract class InferenceLinearLayer : LinearLayer
     }
 
     /// <summary>
+    /// Prepares this layer's wide repack for the fused Q/K/V path and returns it when the
+    /// repack covers complete eight-row groups (no tail rows). Mirrors <see cref="TryWide"/>
+    /// precedence, but only accepts the complete-group forms the fused dispatch can index.
+    /// </summary>
+    internal bool TryPrepareWideFusion(out WideQkvPart part)
+    {
+        part = default;
+        if (!WideAllowed) return false;
+        QuantDType dtype = QuantDtype;
+
+        if (dtype == QuantDType.Q8_0 && Q8_0WideWeights.Enabled)
+        {
+            if (_wideDirect is { } direct8)
+            {
+                part = WideQkvPart.ForQ8_0(direct8);
+                return true;
+            }
+            if (RawQuantizedData is not { } raw || RowPaddedKQuant || OutFeatures % 8 != 0)
+                return false;
+            if (!_wideQ8Tried)
+            {
+                _wideQ8Tried = true;
+                _wideDirect = Q8_0WideWeights.TryCreate(raw, InFeatures, OutFeatures, keepSource: false);
+            }
+            if (_wideDirect is { } created8)
+            {
+                MarkWideOnly(raw);
+                part = WideQkvPart.ForQ8_0(created8);
+                return true;
+            }
+            return false;
+        }
+
+        if (dtype is QuantDType.Q4_K or QuantDType.Q4_K_S or QuantDType.Q4_K_M &&
+            Q4KWideWeights.Enabled)
+        {
+            if (WideByteWeights.Allowed(dtype))
+            {
+                if (_wideByte is null && !_wideByteTried && RawQuantizedData is { } rawByte)
+                {
+                    _wideByte = WideByteWeights.TryCreate(rawByte, InFeatures, OutFeatures, dtype);
+                    _wideByteTried = true;
+                }
+                if (_wideByte is { } byteQ4)
+                {
+                    if (RawQuantizedData is { } rawRelease) MarkWideOnly(rawRelease);
+                    part = WideQkvPart.ForWideByte(byteQ4);
+                    return true;
+                }
+            }
+            if (_wideQ4KDirect is { } direct4)
+            {
+                part = WideQkvPart.ForQ4K(direct4);
+                return true;
+            }
+            if (RawQuantizedData is not { } raw || RowPaddedKQuant || OutFeatures % 8 != 0)
+                return false;
+            if (!_wideQ4KTried)
+            {
+                _wideQ4KTried = true;
+                _wideQ4KDirect = Q4KWideWeights.TryCreate(raw, InFeatures, OutFeatures, keepSource: false);
+            }
+            if (_wideQ4KDirect is { } created4)
+            {
+                MarkWideOnly(raw);
+                part = WideQkvPart.ForQ4K(created4);
+                return true;
+            }
+            return false;
+        }
+
+        if (dtype is QuantDType.Q6_K or QuantDType.Q6_K_S && Q6KWideWeights.Enabled)
+        {
+            if (_wideQ6KDirect is { } direct6)
+            {
+                part = WideQkvPart.ForQ6K(direct6);
+                return true;
+            }
+            if (RawQuantizedData is not { } raw || RowPaddedKQuant || OutFeatures % 8 != 0)
+                return false;
+            if (!_wideQ6KTried)
+            {
+                _wideQ6KTried = true;
+                _wideQ6KDirect = Q6KWideWeights.TryCreate(raw, InFeatures, OutFeatures, keepSource: false);
+            }
+            if (_wideQ6KDirect is { } created6)
+            {
+                MarkWideOnly(raw);
+                part = WideQkvPart.ForQ6K(created6);
+                return true;
+            }
+            return false;
+        }
+
+        if (WideByteWeights.Allowed(dtype))
+        {
+            if (_wideByte is { } directByte)
+            {
+                part = WideQkvPart.ForWideByte(directByte);
+                return true;
+            }
+            if (RawQuantizedData is not { } raw || RowPaddedKQuant)
+                return false;
+            if (!_wideByteTried)
+            {
+                _wideByteTried = true;
+                _wideByte = WideByteWeights.TryCreate(raw, InFeatures, OutFeatures, dtype);
+            }
+            if (_wideByte is { } createdByte)
+            {
+                MarkWideOnly(raw);
+                part = WideQkvPart.ForWideByte(createdByte);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>Adds this layer's bias to <paramref name="result"/> in place, if it has one.</summary>
+    internal void AddBiasIfPresent(Tensor<float> result, int rows)
+    {
+        if (_bias is not null) AddBiasInPlace(result, rows);
+    }
+
+    /// <summary>
     /// Runs the repacked integer kernel for this layer's dtype, if one exists and
     /// its shape is supported. The raw bytes stay the fallback for tail rows and
     /// for shapes the repack refuses.
