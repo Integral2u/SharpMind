@@ -336,6 +336,60 @@ public class OpenAiMapperTests
         Assert.Equal(2, request.MtpTokens);
     }
 
+    // Prompt-lookup extension
+
+    [Fact]
+    public void ApplyToSession_SetsPromptLookupExtensionAndClampsTheChain()
+    {
+        var session = new FakeTestSession();
+        var request = new CreateChatCompletionRequest { PromptLookup = true, PromptLookupDraft = 99 };
+
+        OpenAiMapper.ApplyToSession(request, session);
+
+        Assert.Equal(GenerationConfig.MaxPromptLookupDraft, session.PromptLookupDraft);
+
+        var disabled = new FakeTestSession();
+        OpenAiMapper.ApplyToSession(
+            new CreateChatCompletionRequest { PromptLookup = false, PromptLookupDraft = 4 }, disabled);
+        Assert.Equal(0, disabled.PromptLookupDraft);
+
+        var enabledOnly = new FakeTestSession();
+        OpenAiMapper.ApplyToSession(new CreateChatCompletionRequest { PromptLookup = true }, enabledOnly);
+        Assert.Equal(6, enabledOnly.PromptLookupDraft);
+    }
+
+    [Fact]
+    public void ToCompletionOptions_CarriesPromptLookupExtension()
+    {
+        var request = new CreateCompletionRequest { PromptLookupDraft = 3 };
+        var (_, generation) = OpenAiMapper.ToCompletionOptions(request, TestTokenizer());
+        Assert.Equal(3, generation.PromptLookupDraft);
+
+        var clamped = new CreateCompletionRequest { PromptLookupDraft = 99 };
+        (_, generation) = OpenAiMapper.ToCompletionOptions(clamped, TestTokenizer());
+        Assert.Equal(GenerationConfig.MaxPromptLookupDraft, generation.PromptLookupDraft);
+
+        var off = new CreateCompletionRequest { PromptLookup = false, PromptLookupDraft = 3 };
+        (_, generation) = OpenAiMapper.ToCompletionOptions(off, TestTokenizer());
+        Assert.Equal(0, generation.PromptLookupDraft);
+    }
+
+    [Fact]
+    public void ChatAndCompletionRequests_ParsePromptLookupExtension()
+    {
+        var chat = JsonSerializer.Deserialize<CreateChatCompletionRequest>(
+            """{"model":"m","messages":[],"prompt_lookup":true,"prompt_lookup_draft":4}""");
+        Assert.NotNull(chat);
+        Assert.True(chat!.PromptLookup);
+        Assert.Equal(4, chat.PromptLookupDraft);
+
+        var completion = JsonSerializer.Deserialize<CreateCompletionRequest>(
+            """{"model":"m","prompt":"hi","prompt_lookup":false,"prompt_lookup_draft":2}""");
+        Assert.NotNull(completion);
+        Assert.False(completion!.PromptLookup);
+        Assert.Equal(2, completion.PromptLookupDraft);
+    }
+
     private static Tokenizer TestTokenizer()
         => Tokenizer.FromGguf(["[UNK]", "[BOS]", "[EOS]", "a", "b"], merges: null,
             tokenTypes: null, bosId: 1, eosId: 2, tokenizerModel: "gpt2");

@@ -148,6 +148,13 @@ for (int i = 0; i < cliArgs.Length; i++)
                 options.MtpDraftTokens = Math.Clamp(mtpTokens, 1, GenerationConfig.MaxMtpDraftTokens);
             }
             break;
+        case "--prompt-lookup":
+            options.PromptLookupDraft = 6;
+            break;
+        case "--prompt-lookup-draft" when i + 1 < cliArgs.Length:
+            if (int.TryParse(cliArgs[++i], out var lookupDraft) && lookupDraft > 0)
+                options.PromptLookupDraft = Math.Clamp(lookupDraft, 1, GenerationConfig.MaxPromptLookupDraft);
+            break;
         case "--help" or "-h":
             if (!serviceMode) PrintUsage();
             return;
@@ -941,6 +948,10 @@ static void PrintUsage()
                             completion requests. No effect without an MTP head.
       --mtp-tokens <n>      MTP draft chain length, 1-8 (implies --mtp).
                             Default 4.
+      --prompt-lookup       Prompt-lookup drafting for chat and completion
+                            requests (default draft length 6). Output unchanged.
+      --prompt-lookup-draft <n>
+                            Prompt-lookup draft length, 1-16 (implies enabled).
       -h, --help            Show this help message
     """);
 }

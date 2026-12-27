@@ -116,6 +116,20 @@ public sealed class CreateChatCompletionRequest
     [JsonPropertyName("mtp_tokens")]
     public int? MtpTokens { get; set; }
 
+    /// <summary>
+    /// SharpMind extension: prompt-lookup drafting for this request. Null keeps
+    /// the server default; false disables it. Output is unchanged.
+    /// </summary>
+    [JsonPropertyName("prompt_lookup")]
+    public bool? PromptLookup { get; set; }
+
+    /// <summary>
+    /// SharpMind extension: prompt-lookup draft length, 1..16. Null keeps the
+    /// server default; a positive value implies prompt lookup is enabled.
+    /// </summary>
+    [JsonPropertyName("prompt_lookup_draft")]
+    public int? PromptLookupDraft { get; set; }
+
     [JsonPropertyName("user")]
     public string? User { get; set; }
 }
@@ -318,6 +332,20 @@ public sealed class CreateCompletionRequest
     /// </summary>
     [JsonPropertyName("mtp_tokens")]
     public int? MtpTokens { get; set; }
+
+    /// <summary>
+    /// SharpMind extension: prompt-lookup drafting for this request. Null keeps
+    /// the server default; false disables it. Output is unchanged.
+    /// </summary>
+    [JsonPropertyName("prompt_lookup")]
+    public bool? PromptLookup { get; set; }
+
+    /// <summary>
+    /// SharpMind extension: prompt-lookup draft length, 1..16. Null keeps the
+    /// server default; a positive value implies prompt lookup is enabled.
+    /// </summary>
+    [JsonPropertyName("prompt_lookup_draft")]
+    public int? PromptLookupDraft { get; set; }
 
     [JsonPropertyName("user")]
     public string? User { get; set; }

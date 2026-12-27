@@ -49,7 +49,8 @@ public sealed record GenerationConfig
     // Speculative drafting
 
     /// <summary>
-    /// Prompt-lookup drafting (<see cref="PromptLookupDrafter"/>) in <see cref="StandardGenerator{T}"/>:
+    /// Prompt-lookup drafting (<see cref="PromptLookupDrafter"/>) in
+    /// <see cref="StandardGenerator{T}"/> and <see cref="BatchedGenerator"/>:
     /// the most tokens guessed from the context per verification pass. 0 = off; capped at
     /// <see cref="MaxPromptLookupDraft"/>. Output is unchanged; code edits and quoting get faster.
     /// </summary>

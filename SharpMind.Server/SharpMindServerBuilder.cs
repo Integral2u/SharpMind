@@ -1,5 +1,6 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using SharpMind.Inference;
 using SharpMind.Server.Features;
 
 namespace SharpMind.Server;
@@ -154,6 +155,31 @@ public sealed class SharpMindServerOptions
     /// <see cref="MtpDraft"/>. Set via <c>--mtp-tokens</c>.
     /// </summary>
     public int MtpDraftTokens { get; set; } = 4;
+
+    /// <summary>
+    /// Maximum tokens guessed by prompt-lookup drafting for chat and completion
+    /// requests: 0 disables it (the default), 1..<see cref="GenerationConfig.MaxPromptLookupDraft"/>
+    /// enables it. Works on batched and non-batched requests; output is unchanged.
+    /// Set via <c>--prompt-lookup</c> (6) or <c>--prompt-lookup-draft &lt;n&gt;</c>.
+    /// </summary>
+    public int PromptLookupDraft { get; set; }
+
+    /// <summary>
+    /// Resolves a request's <c>prompt_lookup</c>/<c>prompt_lookup_draft</c>
+    /// overrides against this server default. Null request fields keep the server
+    /// default; <c>prompt_lookup=false</c> disables for that request.
+    /// </summary>
+    public int ResolvePromptLookupDraft(bool? requestEnabled, int? requestDraft)
+    {
+        if (requestEnabled == false) return 0;
+        if (requestDraft is { } draft)
+            return draft <= 0 ? 0 : Math.Clamp(draft, 1, GenerationConfig.MaxPromptLookupDraft);
+
+        int serverDefault = Math.Clamp(PromptLookupDraft, 0, GenerationConfig.MaxPromptLookupDraft);
+        if (requestEnabled == true)
+            return serverDefault > 0 ? serverDefault : 6;
+        return serverDefault;
+    }
 }
 
 /// <summary>

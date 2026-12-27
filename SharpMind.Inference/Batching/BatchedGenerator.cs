@@ -56,6 +56,8 @@ public sealed class BatchedGenerator : IDisposable, IAsyncDisposable
     private readonly int _vocab;
     private readonly int _seqLen;
     private readonly int _maxPosition;
+    /// <summary>Prompt lookup rolls back unverified rows, so every cache must support truncation.</summary>
+    private readonly bool _supportsPromptLookup;
     /// <summary>Chunk size actually used; bounded by the workspace's prefill budget.</summary>
     private readonly int _maxChunkLength;
     private readonly int[] _rowSlots;
@@ -107,6 +109,7 @@ public sealed class BatchedGenerator : IDisposable, IAsyncDisposable
         var builder = cacheBuilder ?? new KVCacherBuilder();
         _caches = new IKVCache[logicalLayers];
         _views = new KVCacheRowView[logicalLayers];
+        bool supportsPromptLookup = logicalLayers > 0;
         for (int i = 0; i < logicalLayers; i++)
         {
             int phys = config.PhysicalLayerIndex(i);
@@ -117,9 +120,11 @@ public sealed class BatchedGenerator : IDisposable, IAsyncDisposable
                 throw new NotSupportedException(
                     $"BatchedGenerator needs a cache that tracks per-row lengths; " +
                     $"{builder.GetType().Name} produced {cache.GetType().Name}.");
+            if (!cache.SupportsTruncate) supportsPromptLookup = false;
             _caches[i] = cache;
             _views[i] = new KVCacheRowView(cache);
         }
+        _supportsPromptLookup = supportsPromptLookup;
 
         if (model.Mtp is not null)
         {
@@ -331,6 +336,17 @@ public sealed class BatchedGenerator : IDisposable, IAsyncDisposable
             seq.MtpReady = false;
             seq.MtpPrefillPrev = null;
             _mtpCache?.ClearRow(seq.Slot);
+            int lookupDraft = _supportsPromptLookup
+                ? Math.Clamp(seq.Generation.PromptLookupDraft, 0, GenerationConfig.MaxPromptLookupDraft)
+                : 0;
+            seq.LookupDrafter = lookupDraft > 0 ? new PromptLookupDrafter() : null;
+            seq.LookupContext = lookupDraft > 0 ? [.. seq.PromptTokens] : null;
+            seq.LookupDraft = lookupDraft > 0 ? new int[lookupDraft] : null;
+            seq.LookupDraftCount = 0;
+            seq.LookupTrunkLen = 0;
+            seq.LookupForwards = 0;
+            seq.LookupDrafted = 0;
+            seq.LookupAccepted = 0;
             _active.Add(seq);
         }
     }
@@ -463,6 +479,7 @@ public sealed class BatchedGenerator : IDisposable, IAsyncDisposable
         if (count == 0) return;
 
         if (_mtpCache is not null && TryDecodeMtp(count)) return;
+        if (TryDecodePromptLookup(count)) return;
         NormalDecodeStep(count);
     }
 
@@ -497,6 +514,157 @@ public sealed class BatchedGenerator : IDisposable, IAsyncDisposable
             for (int i = 0; i < count; i++)
                 SampleAndEmit(_rowSeqs[i], data.Slice(i * _vocab, _vocab));
         }
+    }
+
+    /// <summary>
+    /// One batched prompt-lookup round: rows with prompt-lookup drafting enabled
+    /// each propose their own draft length; rows without it (or with nothing to
+    /// propose) decode one token in the same forward. The batch runs
+    /// <c>[count, 1 + maxDrafts]</c> with zero padding after each row's real
+    /// drafts, accepts the verified prefix per row, then truncates the padded
+    /// cache rows away. Returns false (falling back to the ordinary one-token
+    /// step) when no row has a proposal.
+    /// </summary>
+    private bool TryDecodePromptLookup(int count)
+    {
+        if (count <= 0) return false;
+
+        for (int i = 0; i < count; i++)
+        {
+            var seq = _rowSeqs[i];
+            if (seq.Generation.MtpDraft && _mtpCache is not null)
+                return false; // MTP takes precedence and owns the hidden-state path.
+        }
+
+        int k = 0;
+        bool anyDraft = false;
+        for (int i = 0; i < count; i++)
+        {
+            var seq = _rowSeqs[i];
+            int trunkLen = _caches[0].LengthForRow(seq.Slot);
+            int m = 0;
+            if (seq.LookupDrafter is not null && seq.LookupDraft is not null && seq.LookupContext is not null)
+            {
+                int room = Math.Min(
+                    Math.Min(Math.Clamp(seq.Generation.PromptLookupDraft, 1, GenerationConfig.MaxPromptLookupDraft),
+                        seq.Generation.MaxNewTokens - seq.Generated.Count - 1),
+                    Math.Min(_maxPosition - trunkLen - 1, _seqLen - trunkLen - 2));
+                if (room > seq.LookupDraft.Length) room = seq.LookupDraft.Length;
+                if (room > 0)
+                    m = seq.LookupDrafter.Propose(seq.LookupContext, seq.LookupDraft.AsSpan(0, room));
+                seq.LookupForwards++;
+            }
+            seq.LookupDraftCount = m;
+            seq.LookupTrunkLen = trunkLen;
+            if (m > 0) anyDraft = true;
+            if (m > k) k = m;
+        }
+
+        if (!anyDraft || k <= 0) return false;
+
+        _workspace.Reset();
+        using var runInput = _workspace.Rent<int>([count, 1 + k]);
+        for (int i = 0; i < count; i++)
+        {
+            var seq = _rowSeqs[i];
+            int offset = i * (1 + k);
+            runInput.Data[offset] = seq.PendingToken;
+            int m = seq.LookupDraftCount;
+            for (int j = 0; j < m; j++)
+                runInput.Data[offset + 1 + j] = seq.LookupDraft![j];
+            for (int j = m; j < k; j++)
+                runInput.Data[offset + 1 + j] = 0;
+        }
+
+        for (int i = 0; i < _views.Length; i++) _views[i].SetRows(_rowSlots.AsSpan(0, count));
+
+        var sw = Stopwatch.GetTimestamp();
+        Tensor<float> allLogits;
+        using (AcquireStepGate())
+            allLogits = _model.Forward(runInput, _views, 0, _workspace);
+
+        double seconds = Stopwatch.GetElapsedTime(sw).TotalSeconds;
+        Interlocked.Add(ref _steps, 1);
+        Interlocked.Add(ref _batchTotal, count);
+        double total = Volatile.Read(ref _decodeSeconds) + seconds;
+        Volatile.Write(ref _decodeSeconds, total);
+
+        int emitted = 0;
+        using (allLogits)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                var seq = _rowSeqs[i];
+                int m = seq.LookupDraftCount;
+                int trunkLen = seq.LookupTrunkLen;
+                int runNext = 0;
+                int accepted = 0;
+                bool stopped = false;
+
+                for (; runNext <= m; runNext++)
+                {
+                    int offset = (i * (1 + k) + runNext) * _vocab;
+                    int nextId = Sample(seq, allLogits.Data.Slice(offset, _vocab));
+                    if (TryEmitToken(seq, nextId)) { stopped = true; break; }
+                    emitted++;
+
+                    if (seq.AbandonToken.IsCancellationRequested)
+                    {
+                        Finish(seq, BatchFinishReason.Cancelled);
+                        stopped = true;
+                        break;
+                    }
+
+                    if (runNext < m)
+                    {
+                        if (nextId == seq.LookupDraft![runNext])
+                        {
+                            accepted++;
+                            continue;
+                        }
+
+                        int keepLen = trunkLen + 1 + runNext;
+                        TruncateTrunkRow(seq, keepLen);
+                        if (keepLen >= Math.Min(_seqLen, _maxPosition))
+                        {
+                            Finish(seq, BatchFinishReason.ContextFull);
+                            break;
+                        }
+                        seq.PendingToken = nextId;
+                        seq.State = SequenceState.Decoding;
+                        break;
+                    }
+
+                    // All drafts held; logits[m] predicts the bonus token after the
+                    // last accepted draft. Drop any padding columns past m.
+                    int targetLen = trunkLen + 1 + m;
+                    TruncateTrunkRow(seq, targetLen);
+                    if (targetLen >= Math.Min(_seqLen, _maxPosition))
+                    {
+                        Finish(seq, BatchFinishReason.ContextFull);
+                        break;
+                    }
+                    seq.PendingToken = nextId;
+                    seq.State = SequenceState.Decoding;
+                }
+
+                if (stopped)
+                {
+                    int keep = Math.Min(runNext, m);
+                    TruncateTrunkRow(seq, trunkLen + 1 + keep);
+                }
+
+                if (m > 0)
+                {
+                    seq.LookupDrafted += m;
+                    seq.LookupAccepted += accepted;
+                    seq.LookupDrafter!.Record(m, accepted);
+                }
+            }
+        }
+
+        Interlocked.Add(ref _decodedTokens, emitted);
+        return true;
     }
 
     /// <summary>
@@ -841,6 +1009,7 @@ public sealed class BatchedGenerator : IDisposable, IAsyncDisposable
 
         var gen = seq.Generation;
         seq.Generated.Add(nextId);
+        seq.LookupContext?.Add(nextId);
 
         string fragment = IncrementalDetokenizer.Next(
             _tokenizer, CollectionsMarshal.AsSpan(seq.Generated), ref seq.DetokPrefix, ref seq.DetokRead);

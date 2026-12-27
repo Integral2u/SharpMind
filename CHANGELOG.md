@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Server/API prompt-lookup drafting** - `SharpMindServerOptions.PromptLookupDraft`
+  (`--prompt-lookup`, `--prompt-lookup-draft <n>`, 1-16, default 6 when enabled)
+  and the per-request `prompt_lookup` / `prompt_lookup_draft` extensions now
+  propagate to `/v1/completions`, batched `/v1/chat/completions`, and
+  non-batched chat sessions. `BatchedGenerator` now supports prompt-lookup
+  drafting per row: enabled rows propose their own draft lengths, rows with
+  lookup off or nothing to propose still decode one token in the same
+  `[count, 1+maxDrafts]` verification forward, and each row truncates its
+  unverified/padded cache columns after accepting the verified prefix. Output
+  stays identical to drafting off, `BatchedSequence.PromptLookupStats` reports
+  per-sequence forwards/drafted/accepted counts, and the server default remains
+  off.
+
 ### Changed
 
 - **CPU decode: fused Q/K/V wide projection and low-allocation parallel dispatch** -

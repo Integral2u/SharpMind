@@ -159,6 +159,15 @@ public static class OpenAiMapper
             session.MtpDraftTokens = Math.Clamp(mtpTokens, 1, GenerationConfig.MaxMtpDraftTokens);
         }
 
+        if (request.PromptLookup == false)
+            session.PromptLookupDraft = 0;
+        else if (request.PromptLookupDraft is { } lookupDraft)
+            session.PromptLookupDraft = lookupDraft <= 0
+                ? 0
+                : Math.Clamp(lookupDraft, 1, GenerationConfig.MaxPromptLookupDraft);
+        else if (request.PromptLookup == true)
+            session.PromptLookupDraft = 6;
+
         session.Grammar = ResolveGrammar(request);
     }
 
@@ -186,6 +195,11 @@ public static class OpenAiMapper
             MtpDraftTokens = request.MtpTokens is { } mtpTokens
                 ? Math.Clamp(mtpTokens, 1, GenerationConfig.MaxMtpDraftTokens)
                 : GenerationConfig.Default.MtpDraftTokens,
+            PromptLookupDraft = request.PromptLookup == false
+                ? 0
+                : request.PromptLookupDraft is { } lookupDraft
+                    ? (lookupDraft <= 0 ? 0 : Math.Clamp(lookupDraft, 1, GenerationConfig.MaxPromptLookupDraft))
+                    : request.PromptLookup == true ? 6 : 0,
         };
 
         var sampling = new SamplingConfig

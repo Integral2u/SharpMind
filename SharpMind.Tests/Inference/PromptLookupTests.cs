@@ -288,6 +288,140 @@ public sealed class PromptLookupTests
         AssertCacheConsistent(gen, prompt, on.Ids);
     }
 
+    [Fact]
+    public async Task BatchedPromptLookup_SameTokensAsStandardAndSavesForwards()
+    {
+        using var model = BuildModel();
+        var standard = NewGenerator(model);
+        int[] promptA = AbPrompt(120, 11);
+        int[] promptB = AbPrompt(110, 12);
+
+        var offA = await Generate(standard, promptA, 0, constraint: AbConstraint(60), maxNewTokens: 60);
+        var offB = await Generate(standard, promptB, 0, constraint: AbConstraint(60), maxNewTokens: 60);
+
+        await using var batch = new BatchedGenerator(model, Tokenizer, new BatchedGeneratorOptions
+        {
+            MaxBatch = 2,
+            MaxSeqLen = 256,
+        });
+        var samplingA = new SamplingConfig { Temperature = 0f, TopK = 0, TopP = 1f, Constraint = AbConstraint(60) };
+        var samplingB = new SamplingConfig { Temperature = 0f, TopK = 0, TopP = 1f, Constraint = AbConstraint(60) };
+        var generation = new GenerationConfig
+        {
+            MaxNewTokens = 60,
+            StopTokenIds = [Tokenizer.EosId],
+            RepetitionPenalty = 1f,
+            PromptLookupDraft = Draft,
+            Stream = true,
+        };
+
+        var seqA = await batch.EnqueueTokensAsync(promptA, samplingA, generation);
+        var seqB = await batch.EnqueueTokensAsync(promptB, samplingB, generation);
+        await Task.WhenAll(seqA.WhenCompleted, seqB.WhenCompleted).WaitAsync(TimeSpan.FromMinutes(2));
+
+        Assert.Equal(offA.Ids, seqA.GeneratedIds);
+        Assert.Equal(offB.Ids, seqB.GeneratedIds);
+        Assert.Equal(BatchFinishReason.MaxTokens, seqA.FinishReason);
+        Assert.Equal(BatchFinishReason.MaxTokens, seqB.FinishReason);
+        Assert.True(seqA.PromptLookupStats.Accepted > 0, $"row A: {seqA.PromptLookupStats}");
+        Assert.True(seqB.PromptLookupStats.Accepted > 0, $"row B: {seqB.PromptLookupStats}");
+        Assert.True(seqA.PromptLookupStats.Forwards < offA.Ids.Length, $"row A forwards: {seqA.PromptLookupStats}");
+        Assert.True(batch.Stats.AverageBatchSize > 1.2, $"batch did not share a step: {batch.Stats.AverageBatchSize:0.00}");
+    }
+
+    [Fact]
+    public async Task BatchedPromptLookup_MixedRows_EnabledRowStillDrafts()
+    {
+        using var model = BuildModel();
+        var standard = NewGenerator(model);
+        int[] promptA = AbPrompt(100, 13);
+        int[] promptB = AbPrompt(100, 14);
+
+        var offA = await Generate(standard, promptA, 0, constraint: AbConstraint(40), maxNewTokens: 40);
+        var offB = await Generate(standard, promptB, 0, constraint: AbConstraint(40), maxNewTokens: 40);
+
+        await using var batch = new BatchedGenerator(model, Tokenizer, new BatchedGeneratorOptions
+        {
+            MaxBatch = 2,
+            MaxSeqLen = 256,
+        });
+        var samplingA = new SamplingConfig { Temperature = 0f, TopK = 0, TopP = 1f, Constraint = AbConstraint(40) };
+        var samplingB = new SamplingConfig { Temperature = 0f, TopK = 0, TopP = 1f, Constraint = AbConstraint(40) };
+        var on = new GenerationConfig
+        {
+            MaxNewTokens = 40,
+            StopTokenIds = [Tokenizer.EosId],
+            RepetitionPenalty = 1f,
+            PromptLookupDraft = Draft,
+            Stream = true,
+        };
+        var off = on with { PromptLookupDraft = 0 };
+
+        var seqA = await batch.EnqueueTokensAsync(promptA, samplingA, on);
+        var seqB = await batch.EnqueueTokensAsync(promptB, samplingB, off);
+        await Task.WhenAll(seqA.WhenCompleted, seqB.WhenCompleted).WaitAsync(TimeSpan.FromMinutes(2));
+
+        Assert.Equal(offA.Ids, seqA.GeneratedIds);
+        Assert.Equal(offB.Ids, seqB.GeneratedIds);
+        Assert.Equal(offA.Text, seqA.Text);
+        Assert.Equal(offB.Text, seqB.Text);
+        Assert.True(seqA.PromptLookupStats.Accepted > 0, $"enabled row: {seqA.PromptLookupStats}");
+        Assert.True(seqA.PromptLookupStats.Forwards < offA.Ids.Length, $"enabled row: {seqA.PromptLookupStats}");
+        Assert.Equal(new PromptLookupStats(), seqB.PromptLookupStats);
+        // The enabled row finishes in fewer steps, so the tail runs alone; any
+        // mean above one proves the rows still shared decode forwards.
+        Assert.True(batch.Stats.AverageBatchSize > 1.0, $"batch did not share a step: {batch.Stats.AverageBatchSize:0.00}");
+    }
+
+    [Fact]
+    public async Task BatchedPromptLookup_StopsAndTokenLimitInsideRun_SameTokensAndText()
+    {
+        using var model = BuildModel();
+        var standard = NewGenerator(model);
+        int[] promptStop = AbPrompt(120, 3);
+        int[] promptMax = AbPrompt(100, 15);
+        string[] stops = ["bab", "abba"];
+
+        var offStop = await Generate(standard, promptStop, 0, constraint: AbConstraint(40), maxNewTokens: 40, stopStrings: stops);
+        var offMax = await Generate(standard, promptMax, 0, constraint: AbConstraint(5), maxNewTokens: 5);
+
+        await using var batch = new BatchedGenerator(model, Tokenizer, new BatchedGeneratorOptions
+        {
+            MaxBatch = 2,
+            MaxSeqLen = 256,
+        });
+        var samplingStop = new SamplingConfig { Temperature = 0f, TopK = 0, TopP = 1f, Constraint = AbConstraint(40) };
+        var samplingMax = new SamplingConfig { Temperature = 0f, TopK = 0, TopP = 1f, Constraint = AbConstraint(5) };
+        var genStop = new GenerationConfig
+        {
+            MaxNewTokens = 40,
+            StopTokenIds = [Tokenizer.EosId],
+            StopStrings = stops,
+            RepetitionPenalty = 1f,
+            PromptLookupDraft = Draft,
+            Stream = true,
+        };
+        var genMax = new GenerationConfig
+        {
+            MaxNewTokens = 5,
+            StopTokenIds = [Tokenizer.EosId],
+            RepetitionPenalty = 1f,
+            PromptLookupDraft = Draft,
+            Stream = true,
+        };
+
+        var seqStop = await batch.EnqueueTokensAsync(promptStop, samplingStop, genStop);
+        var seqMax = await batch.EnqueueTokensAsync(promptMax, samplingMax, genMax);
+        await Task.WhenAll(seqStop.WhenCompleted, seqMax.WhenCompleted).WaitAsync(TimeSpan.FromMinutes(2));
+
+        Assert.Equal(offStop.Ids, seqStop.GeneratedIds);
+        Assert.Equal(offStop.Text, seqStop.Text);
+        Assert.Equal(offMax.Ids, seqMax.GeneratedIds);
+        Assert.Equal(offMax.Text, seqMax.Text);
+        Assert.Equal(BatchFinishReason.MaxTokens, seqMax.FinishReason);
+        Assert.Equal(5, seqMax.GeneratedIds.Count);
+    }
+
     private const string Letters = "abcdefgh";
 
     /// <summary>Every pair of the eight letters: every step finds a match and drafts.</summary>
