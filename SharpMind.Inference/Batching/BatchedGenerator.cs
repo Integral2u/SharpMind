@@ -87,7 +87,7 @@ public sealed class BatchedGenerator : IDisposable, IAsyncDisposable
         _options = options ?? new BatchedGeneratorOptions();
         ArgumentOutOfRangeException.ThrowIfLessThan(_options.MaxBatch, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(_options.MaxQueued, 0);
-        ArgumentOutOfRangeException.ThrowIfLessThan(_options.MaxChunkLength, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(_options.MaxChunkLength, 0);
 
         var config = model.Config;
         int logicalLayers = config.NumLogicalLayers;
@@ -103,9 +103,6 @@ public sealed class BatchedGenerator : IDisposable, IAsyncDisposable
         _seqLen = ModelConfig.ComputeMaxCacheLength(config, _options.MaxSeqLen);
         _maxPosition = config.MaxPosition;
         _vocab = config.VocabSize;
-        // The workspace budgets for min(MaxSeqLen, 128) prefill tokens; a larger
-        // chunk would overflow its bump allocator.
-        _maxChunkLength = Math.Max(1, Math.Min(_options.MaxChunkLength, Math.Min(_seqLen, 128)));
 
         var builder = cacheBuilder ?? new KVCacherBuilder();
         _caches = new IKVCache[logicalLayers];
@@ -143,6 +140,8 @@ public sealed class BatchedGenerator : IDisposable, IAsyncDisposable
         int workspaceLayers = config.IsLooped ? 1 : config.NumLogicalLayers;
         _workspace = MemoryHelpers.CreateWorkspace(Workspace.CalculateRequiredSize(
             config.HiddenDim, config.FfnDim, config.VocabSize, workspaceLayers, config.MaxSeqLen));
+        _maxChunkLength = Math.Max(1, Math.Min(_seqLen,
+            Prefill.ResolveChunkLength(model, _workspace, _caches, _options.MaxChunkLength)));
 
         _rowSlots = new int[_options.MaxBatch];
         _rowSeqs = new BatchedSequence[_options.MaxBatch];

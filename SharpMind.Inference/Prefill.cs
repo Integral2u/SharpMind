@@ -18,19 +18,74 @@ namespace SharpMind.Inference;
 public static class Prefill
 {
     /// <summary>
-    /// Maximum prompt tokens fed to a single <see cref="Transformer.ForwardLastLogits"/>
-    /// call. Kept below the prefill sizing cap (128) used by
-    /// <see cref="Core.Memory.Workspace.CalculateRequiredSize"/> so each chunk fits
-    /// with headroom for the chunk input and logits tensors, even on models where
-    /// the workspace is sized by the estimate itself rather than the 100 MB floor.
+    /// Legacy conservative prompt-token cap fed to a single
+    /// <see cref="Transformer.ForwardLastLogits"/> call. Adaptive chunking starts
+    /// from the model's workspace budget and caps at <see cref="MaxAutoChunkLength"/>;
+    /// this value remains the fallback for non-contiguous KV caches and explicit caps.
     /// </summary>
     public const int MaxChunkLength = 64;
 
     /// <summary>
-    /// Runs <paramref name="promptIds"/> through the model in chunks of at most
-    /// <see cref="MaxChunkLength"/>, accumulating the KV cache.
+    /// Upper bound on an adaptive prefill chunk, matching
+    /// <see cref="Core.Memory.Workspace.PrefillSizingTokens"/>, the token count the
+    /// workspace sizing formula budgets for.
+    /// </summary>
+    public const int MaxAutoChunkLength = Core.Memory.Workspace.PrefillSizingTokens;
+
+    /// <summary>
+    /// Picks a prefill chunk size from the workspace's actual capacity and the model's
+    /// per-token workspace estimate. The estimate already carries headroom, and this
+    /// leaves another 25% unused so a prefill cannot overflow a workspace that was
+    /// sized by <see cref="Core.Memory.Workspace.CalculateRequiredSize"/>. A
+    /// non-contiguous KV cache keeps the old 64-token cap because its temporary K/V
+    /// copy is not part of the per-token estimate. A positive
+    /// <paramref name="requestedChunkLength"/> is an upper cap, not a demand.
+    /// </summary>
+    internal static int ResolveChunkLength(
+        Transformer model,
+        Core.Memory.IWorkspace workspace,
+        IKVCache[]? caches,
+        int requestedChunkLength = 0)
+    {
+        var config = model.Config;
+        int cap = requestedChunkLength > 0 ? requestedChunkLength : MaxAutoChunkLength;
+        cap = Math.Min(cap, MaxAutoChunkLength);
+
+        if (caches is { Length: > 0 })
+        {
+            for (int i = 0; i < caches.Length; i++)
+            {
+                if (!caches[i].IsContiguous)
+                {
+                    cap = Math.Min(cap, MaxChunkLength);
+                    break;
+                }
+            }
+        }
+
+        cap = Math.Min(cap, Math.Max(1, config.MaxSeqLen));
+        if (cap <= 1) return 1;
+
+        int workspaceLayers = Math.Max(1, config.IsLooped ? 1 : config.NumLogicalLayers);
+        long perTokenBytes = Core.Memory.Workspace.EstimatePrefillTokenBytes(
+            config.HiddenDim, config.FfnDim, workspaceLayers);
+        long fixedBytes = (long)config.VocabSize * sizeof(float) + 4096;
+        long usable = workspace.CapacityBytes - fixedBytes;
+        if (usable <= 0 || perTokenBytes <= 0) return 1;
+
+        long fit = usable * 3 / 4 / perTokenBytes;
+        int resolved = (int)Math.Min(cap, Math.Min(fit, int.MaxValue));
+        return Math.Max(1, resolved);
+    }
+
+    /// <summary>
+    /// Runs <paramref name="promptIds"/> through the model in chunks of at most the
+    /// resolved chunk length (adaptive by default, <see cref="MaxAutoChunkLength"/> at
+    /// most), accumulating the KV cache.
     /// Returns the logits for the last prompt token, valid until the caller resets
     /// <paramref name="workspace"/>.
+    ///
+    /// <paramref name="maxChunkLength"/> optionally caps the chunk size (0 = adaptive).
     ///
     /// Chunking is numerically identical to a single-shot prefill: each chunk starts
     /// at the current cache length, so positions (learned embeddings, RoPE, KV slots)
@@ -62,10 +117,13 @@ public static class Prefill
         Core.Memory.IWorkspace workspace,
         Action<double>? progress = null,
         int? startPosition = null,
-        Action<int, int, int>? chunkCompleted = null)
+        Action<int, int, int>? chunkCompleted = null,
+        int maxChunkLength = 0)
     {
         if (promptIds.Length == 0)
             throw new ArgumentException("Prompt produced no token IDs; cannot prefill.", nameof(promptIds));
+
+        int chunkLength = ResolveChunkLength(model, workspace, caches, maxChunkLength);
 
         // RoPE (and learned positional embeddings) index the absolute conversation
         // position, which no longer equals cache length once a sliding-window trim
@@ -82,7 +140,7 @@ public static class Prefill
 
         // A single chunk that fits goes straight through. One that would overflow the
         // cache takes the loop below, which trims first, like any longer prompt.
-        if (promptIds.Length <= MaxChunkLength && caches[0].Length + promptIds.Length <= caches[0].MaxSeqLen)
+        if (promptIds.Length <= chunkLength && caches[0].Length + promptIds.Length <= caches[0].MaxSeqLen)
         {
             workspace.Reset();
             var result = RunChunk(model, caches, promptIds, 0, promptIds.Length, project: true, workspace, position)!;
@@ -105,7 +163,7 @@ public static class Prefill
             int len = 0;
             for (int start = 0; start < promptIds.Length; start += len)
             {
-                len = Math.Min(MaxChunkLength, promptIds.Length - start);
+                len = Math.Min(chunkLength, promptIds.Length - start);
 
                 // Sliding-window safety: when the next chunk would overflow
                 // the KV cache, trim to half capacity so there is room to

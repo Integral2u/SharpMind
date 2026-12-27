@@ -19,6 +19,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   to ~95 KB/token (gen0 collections 12 -> 3 per 64 tokens) and the `stages`
   matmul call count fell from 144 to 96 per token, with identical greedy output.
   GPU paths are unchanged.
+- **Adaptive prefill chunking** - `Prefill.ForwardLastLogitsChunked` now resolves
+  its chunk length from the model's per-token workspace estimate and the
+  workspace's actual capacity (75% safety budget, capped at 128 tokens) instead
+  of a fixed 64. `BatchedGeneratorOptions.MaxChunkLength` defaults to 0 (adaptive;
+  a positive value remains an upper cap) and the batcher uses the same resolver.
+  Small and medium models prefill longer prompts in fewer chunks; non-contiguous
+  KV caches keep the conservative 64-token cap, and tight/custom workspaces
+  resolve smaller chunks rather than overflowing.
 
 ### Fixed
 

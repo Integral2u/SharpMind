@@ -85,6 +85,25 @@ public sealed unsafe class Workspace : IWorkspace
     }
 
     /// <summary>
+    /// Prefill token count the workspace sizing formula budgets for. Chunked prefill
+    /// may use fewer tokens when a workspace is tighter or a caller caps the chunk.
+    /// </summary>
+    public const int PrefillSizingTokens = 128;
+
+    /// <summary>
+    /// Conservative per-token workspace estimate used by <see cref="CalculateRequiredSize"/>.
+    /// Exposed so callers that chunk a forward pass over a pre-allocated workspace can
+    /// size each chunk from the same budget rather than a fixed token count.
+    /// </summary>
+    public static long EstimatePrefillTokenBytes(long hiddenDim, long ffnDim, int numLayers)
+    {
+        long perLayer = 14 * hiddenDim + 4 * ffnDim;
+        // Embedding input (1H) + layers + final norm (1H).
+        long perTokenFloats = hiddenDim + numLayers * perLayer + hiddenDim;
+        return perTokenFloats * sizeof(float);
+    }
+
+    /// <summary>
     /// Estimates the required workspace size based on model configuration and maximum prefill length.
     ///
     /// The formula accounts for all intermediate tensors allocated by a single forward pass
@@ -113,8 +132,7 @@ public sealed unsafe class Workspace : IWorkspace
     public static long CalculateRequiredSize(long hiddenDim, long ffnDim, long vocabSize, int numLayers, int maxSeqLen)
     {
         long bytesPerFloat = 4;
-        long hidden = hiddenDim;
-        long ffn = ffnDim;
+        long perTokenBytes = EstimatePrefillTokenBytes(hiddenDim, ffnDim, numLayers);
 
         // Per-layer, per-token estimate (attention + q/k norms + gated FFN +
         // post-attn/post-ffn norms + non-contiguous KV temp overhead).
@@ -122,19 +140,17 @@ public sealed unsafe class Workspace : IWorkspace
         //   tempK + tempV + Wo + postAttnNorm + norm2 + down + postFfnNorm +
         //   qNorm + kNorm
         // 4×ffn covers: fused(2×ffn) + gated(ffn) + headroom(1×ffn).
-        long perLayer = 14 * hidden + 4 * ffn;
 
         // Per-token floats — all layers accumulate (bump allocator never reset mid-pass).
         // Embedding input (1H) + layers + final norm (1H).
-        long perTokenFloats = hidden + numLayers * perLayer + hidden;
 
         // Fixed allocation — LM head / logits output [Batch, VocabSize], does NOT
         // scale with sequence length (ForwardLastLogits only projects the last token).
         long fixedFloats = vocabSize;
 
         // Cap prefill length to keep workspace under ~1 GiB for most models.
-        int effectivePrefillLen = Math.Min(maxSeqLen, 128);
-        long total = (perTokenFloats * effectivePrefillLen + fixedFloats) * bytesPerFloat;
+        int effectivePrefillLen = Math.Min(maxSeqLen, PrefillSizingTokens);
+        long total = perTokenBytes * effectivePrefillLen + fixedFloats * bytesPerFloat;
 
         // Minimum 100MB to cover small-batch / short-prompt overheads.
         return Math.Max(100 * 1024 * 1024, total);
