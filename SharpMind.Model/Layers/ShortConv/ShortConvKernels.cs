@@ -69,7 +69,7 @@ internal static class ShortConvKernels
     /// <param name="kernel">[taps, hidden] F32 conv kernel, GGUF row-major [kernelRow, channel].</param>
     internal static unsafe void ApplyConv(
         Tensor<float> bx, Tensor<float> state, Tensor<float> kernel,
-        Tensor<float> output, int batch, int seq, int hidden, int taps)
+        Tensor<float> output, int batch, int seq, int hidden, int taps, int[]? rowMap = null)
     {
         int stateRows = taps - 1;
         fixed (float* pBx = bx.Data, pState = state.Data, pKernel = kernel.Data, pOut = output.Data)
@@ -78,9 +78,10 @@ internal static class ShortConvKernels
             int stStride = stateRows * hidden;
             for (int b = 0; b < batch; b++)
             {
-                float* sbx = pBx + b * bxStride;
-                float* sst = pState + b * stStride;
-                float* so = pOut + b * bxStride;
+                int stateRow = rowMap is null ? b : rowMap[b];
+                float* sbx = pBx + (long)b * bxStride;
+                float* sst = pState + (long)stateRow * stStride;
+                float* so = pOut + (long)b * bxStride;
                 for (int t = 0; t < seq; t++)
                 {
                     float* orow = so + t * hidden;
@@ -108,7 +109,7 @@ internal static class ShortConvKernels
     /// produced fewer than <c>taps - 1</c> new rows (a single-token decode).
     /// </summary>
     internal static unsafe void UpdateState(
-        Tensor<float> bx, Tensor<float> state, int batch, int seq, int hidden, int stateRows)
+        Tensor<float> bx, Tensor<float> state, int batch, int seq, int hidden, int stateRows, int[]? rowMap = null)
     {
         fixed (float* pBx = bx.Data, pState = state.Data)
         {
@@ -116,8 +117,9 @@ internal static class ShortConvKernels
             int stStride = stateRows * hidden;
             for (int b = 0; b < batch; b++)
             {
-                float* sbx = pBx + b * bxStride;
-                float* sst = pState + b * stStride;
+                int stateRow = rowMap is null ? b : rowMap[b];
+                float* sbx = pBx + (long)b * bxStride;
+                float* sst = pState + (long)stateRow * stStride;
                 for (int i = 0; i < stateRows; i++)
                 {
                     int src = seq + i; // row index within the [state | bx] chronology

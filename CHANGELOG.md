@@ -8,6 +8,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Continuous batching for hybrid/recurrent models** - `BatchedGenerator`
+  no longer rejects recurrent or short-conv layers. It allocates per-row
+  `DeltaNetCache` / `ShortConvCache` state alongside attention KV caches;
+  `DeltaNetCache` and `ShortConvCache` now track per-row lengths and implement
+  `AdvanceRow`, `MoveRow`, and `ClearRow` (snapshots require uniform lengths),
+  while `DeltaNetLayer` and `ShortConvLayer` map `KVCacheRowView` rows into
+  per-row state and the short-conv kernels accept a row map. Prompt lookup and
+  MTP drafting stay disabled when a non-truncatable cache is present. This
+  makes Qwen3.5 hybrid and LFM2 short-conv models usable through the default
+  batched server paths; verified by synthetic hybrid/short-conv batching
+  tests against `StandardGenerator` and a `Qwen3.5-0.8B` batchbench run. The
+  batcher also budgets `ComputeMaxCacheLength` for `MaxBatch` rows when
+  `MaxSeqLen` is unset, matching the server's pre-divided per-row budget.
 - **Opt-in f16 KV cache** - `F16KVCache` stores keys and values as IEEE-754
   half precision with the float cache's `[batch, kvHead, position, headDim]`
   layout, ragged-row operations for `BatchedGenerator`, and a dedicated snapshot

@@ -226,7 +226,26 @@ public sealed class DeltaNetLayer : IDisposable
         float eps = _config.NormEps;
         float qScale = 1f / MathF.Sqrt(keyHeadDim);
 
-        var deltaCache = cache as DeltaNetCache;
+        KVCacheRowView? cacheView = cache as KVCacheRowView;
+        var deltaCache = cache as DeltaNetCache
+            ?? (cacheView?.Parent as DeltaNetCache);
+        if (cache is not null && deltaCache is null)
+            throw new InvalidOperationException(
+                $"DeltaNetLayer expects a DeltaNetCache, got {cache.GetType().Name}.");
+        if (deltaCache is not null)
+        {
+            if (cacheView is not null)
+            {
+                if (batch > cacheView.Count)
+                    throw new InvalidOperationException(
+                        $"DeltaNet cache view maps {cacheView.Count} row(s) but this forward sees {batch}.");
+            }
+            else if (batch > deltaCache.RowCount)
+            {
+                throw new InvalidOperationException(
+                    $"DeltaNetCache holds {deltaCache.RowCount} sequence(s) but this forward sees {batch}.");
+            }
+        }
         var convState = deltaCache?.ConvState ?? _fallbackConvState;
         var deltaState = deltaCache?.DeltaState ?? _fallbackDeltaState;
         if (convState.Shape[0] < batch || deltaState.Shape[0] < batch)
@@ -267,8 +286,9 @@ public sealed class DeltaNetLayer : IDisposable
 
         for (int b = 0; b < batch; b++)
         {
-            int convStateBase = b * convStateStride;
-            int deltaStateBase = b * nVHeads * deltaLayerStride;
+            int stateRow = cacheView is not null ? cacheView.GetParentRow(b) : b;
+            int convStateBase = stateRow * convStateStride;
+            int deltaStateBase = stateRow * nVHeads * deltaLayerStride;
 
             for (int t = 0; t < seq; t++)
             {
@@ -381,7 +401,14 @@ public sealed class DeltaNetLayer : IDisposable
             }
         }
 
-        deltaCache?.Advance(seq);
+        if (deltaCache is not null)
+        {
+            for (int b = 0; b < batch; b++)
+            {
+                int stateRow = cacheView is not null ? cacheView.GetParentRow(b) : b;
+                deltaCache.AdvanceRow(stateRow, seq);
+            }
+        }
         DecodeProfiler.Mark(DecodeStage.DeltaNet, tDeltaNet);
         try
         {

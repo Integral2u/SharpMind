@@ -93,40 +93,51 @@ public sealed class BatchedGenerator : IDisposable, IAsyncDisposable
 
         var config = model.Config;
         int logicalLayers = config.NumLogicalLayers;
-        for (int i = 0; i < logicalLayers; i++)
-        {
-            int phys = config.PhysicalLayerIndex(i);
-            if (config.IsShortConvLayer(phys) || config.IsRecurrentLayer(phys))
-                throw new NotSupportedException(
-                    "BatchedGenerator requires attention-only models: layer " + phys +
-                    " is recurrent and its state cannot be addressed per row.");
-        }
 
-        _seqLen = ModelConfig.ComputeMaxCacheLength(config, _options.MaxSeqLen);
+        // Caches allocate MaxBatch rows, so the KV memory budget must account for
+        // every row, not one.
+        _seqLen = ModelConfig.ComputeMaxCacheLength(config, _options.MaxSeqLen, batchSize: _options.MaxBatch);
         _maxPosition = config.MaxPosition;
         _vocab = config.VocabSize;
 
         var builder = cacheBuilder ?? new KVCacherBuilder();
         _caches = new IKVCache[logicalLayers];
         _views = new KVCacheRowView[logicalLayers];
-        bool supportsPromptLookup = logicalLayers > 0;
+        bool allCachesTruncatable = logicalLayers > 0;
         for (int i = 0; i < logicalLayers; i++)
         {
             int phys = config.PhysicalLayerIndex(i);
-            var cache = config.IsMla
-                ? builder.CreateMlaKvCache(_options.MaxBatch, _seqLen, config.KvLoraRank + config.MlaRopeHeadDim)
-                : builder.CreateKVCache(_options.MaxBatch, config.NumKvHeads, _seqLen, config.HeadDimForLayer(phys));
+            IKVCache cache;
+            if (config.IsShortConvLayer(phys))
+            {
+                cache = new ShortConvCache(config.ShortConvCacheLength - 1, config.HiddenDim,
+                    _options.MaxBatch, _seqLen);
+            }
+            else if (config.IsRecurrentLayer(phys))
+            {
+                cache = new DeltaNetCache(config.SsmConvKernel, config.SsmConvDim,
+                    config.SsmTimeStepRank, config.SsmStateSize, config.SsmValueHeadDim,
+                    _options.MaxBatch, _seqLen);
+            }
+            else
+            {
+                cache = config.IsMla
+                    ? builder.CreateMlaKvCache(_options.MaxBatch, _seqLen, config.KvLoraRank + config.MlaRopeHeadDim)
+                    : builder.CreateKVCache(_options.MaxBatch, config.NumKvHeads, _seqLen, config.HeadDimForLayer(phys));
+            }
             if (!cache.SupportsRaggedRows)
                 throw new NotSupportedException(
                     $"BatchedGenerator needs a cache that tracks per-row lengths; " +
                     $"{builder.GetType().Name} produced {cache.GetType().Name}.");
-            if (!cache.SupportsTruncate) supportsPromptLookup = false;
+            if (!cache.SupportsTruncate) allCachesTruncatable = false;
             _caches[i] = cache;
             _views[i] = new KVCacheRowView(cache);
         }
-        _supportsPromptLookup = supportsPromptLookup;
+        _supportsPromptLookup = allCachesTruncatable;
 
-        if (model.Mtp is not null)
+        // MTP verifies draft chains by rolling caches back; recurrent caches cannot
+        // rewind their state, so keep MTP disabled for hybrid/recurrent models.
+        if (model.Mtp is not null && allCachesTruncatable)
         {
             var mtpCache = config.IsMla
                 ? builder.CreateMlaKvCache(_options.MaxBatch, _seqLen, config.KvLoraRank + config.MlaRopeHeadDim)
