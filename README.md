@@ -512,11 +512,12 @@ Multi-token drafting lives in `StandardGenerator` and `BatchedGenerator`: set `G
 
 ### KV-cache strategies
 
-The attention cache is just as swappable as the generator: sessions build one through an `IKVCacheBuilder`, chosen by `ChatSession<T,C>`'s second type parameter (or by `CacheStrategy` on the CUI's Options screen). SharpMind ships four:
+The attention cache is just as swappable as the generator: sessions build one through an `IKVCacheBuilder`, chosen by `ChatSession<T,C>`'s second type parameter (or by `CacheStrategy` on the CUI's Options screen). SharpMind ships five:
 
 | Cache | Idea | Where |
 |---|---|---|
 | `KVCacherBuilder` (Standard) | Full-precision float32 K/V in one flat pre-allocated buffer. Simplest, most memory per sequence, and the default. | `SharpMind.Model/KVCacherBuilder.cs` |
+| `F16KVCacherBuilder` | IEEE-754 half-precision K/V in the same row layout; halves KV memory and bandwidth with near-lossless precision. Attended to through the float flash kernel after widening each shared KV head once. Exposed as `CacheStrategy.F16` / `HostedKvCache.F16` / `--kv-cache f16`; opt-in (f32 remains the default). | `SharpMind.Model/F16KVCache.cs` |
 | `PagedKVCacherBuilder` | Block/page-based allocation — better for many concurrent or growing sequences than one big contiguous reservation. | `SharpMind.Model/PagedKVCacherBuilder.cs` |
 | `QuantizedKVCacherBuilder` | K/V stored block-quantized (Q8_0 by default, other `QuantDType`s selectable) — far less memory at a small accuracy cost. | `SharpMind.Model/QuantizedKVCacherBuilder.cs` |
 | `Int8KVCacherBuilder` | K and V stored as int8 with symmetric scaling (values: one scale per row; keys: one scale per 16 values, so outlier channels don't spoil the block) and attended to by a dedicated int8 flash-attention kernel (`ScaledDotProductI8`) — about ¼ of Standard's memory. Exposed in the CUI as `CacheStrategy.Int8`; opt-in. | `SharpMind.Model/Int8KVCacherBuilder.cs` |

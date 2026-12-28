@@ -462,6 +462,7 @@ public static class SessionLauncher
         Type cacheBuilder = options.Cache switch
         {
             CacheStrategy.Standard => typeof(KVCacherBuilder),
+            CacheStrategy.F16 => typeof(F16KVCacherBuilder),
             CacheStrategy.Paged => typeof(PagedKVCacherBuilder),
             CacheStrategy.Quantized => typeof(QuantizedKVCacherBuilder),
             CacheStrategy.Int8 => typeof(Int8KVCacherBuilder),

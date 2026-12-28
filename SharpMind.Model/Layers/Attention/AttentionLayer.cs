@@ -98,6 +98,20 @@ namespace SharpMind.Model.Layers.Attention;
         int seqLen, int kvLen, int headDim, float scale, bool causal,
         int qStride, int oStride, float alibiSlope, int windowSize);
 
+    [PuzzleCornerPiece(SharpMindConfig.KeyAttentionF16,
+        SharpMindConfig.ValMhaFlashF16Avx2, NS + "." + nameof(AttentionKernels.ScaledDotProductFlashF16AVX2),
+        SharpMindConfig.ValMhaFlashF16Fma, NS + "." + nameof(AttentionKernels.ScaledDotProductFlashF16FMA),
+        SharpMindConfig.ValMhaFlashF16Scalar, NS + "." + nameof(AttentionKernels.ScaledDotProductFlashF16Scalar),
+        SharpMindConfig.ValGqaFlashF16Avx2, NS + "." + nameof(AttentionKernels.ScaledDotProductFlashF16AVX2),
+        SharpMindConfig.ValGqaFlashF16Fma, NS + "." + nameof(AttentionKernels.ScaledDotProductFlashF16FMA),
+        SharpMindConfig.ValGqaFlashF16Scalar, NS + "." + nameof(AttentionKernels.ScaledDotProductFlashF16Scalar),
+        SharpMindConfig.ValMqaFlashF16Avx2, NS + "." + nameof(AttentionKernels.ScaledDotProductFlashF16AVX2),
+        SharpMindConfig.ValMqaFlashF16Fma, NS + "." + nameof(AttentionKernels.ScaledDotProductFlashF16FMA),
+        SharpMindConfig.ValMqaFlashF16Scalar, NS + "." + nameof(AttentionKernels.ScaledDotProductFlashF16Scalar))]
+    public abstract unsafe void ScaledDotProductF16(float* q, byte* kQuant, byte* vQuant, float* output,
+        int seqLen, int kvLen, int headDim, float scale, bool causal,
+        int qStride, int oStride, float alibiSlope, int windowSize);
+
     [PuzzleCornerPiece(SharpMindConfig.KeyAttentionI8,
         SharpMindConfig.ValMhaFlashI8Avx2, NS + "." + nameof(AttentionKernels.ScaledDotProductFlashI8AVX2),
         SharpMindConfig.ValMhaFlashI8Fma, NS + "." + nameof(AttentionKernels.ScaledDotProductFlashI8FMA),
@@ -124,6 +138,9 @@ namespace SharpMind.Model.Layers.Attention;
                 break;
             case QuantDType.Q8_0:
                 ScaledDotProductQ8_0(q, kQuant, vQuant, output, seqLen, kvLen, headDim, scale, causal, qStride, oStride, alibiSlope, windowSize);
+                break;
+            case QuantDType.F16:
+                ScaledDotProductF16(q, kQuant, vQuant, output, seqLen, kvLen, headDim, scale, causal, qStride, oStride, alibiSlope, windowSize);
                 break;
             case QuantDType.I8:
                 ScaledDotProductI8(q, kQuant, vQuant, output, seqLen, kvLen, headDim, scale, causal, qStride, oStride, alibiSlope, windowSize);
@@ -585,10 +602,13 @@ namespace SharpMind.Model.Layers.Attention;
             int units = grouped ? batch * numKv : totalHeads;
 
             // Pre-allocate temporary buffers for non-contiguous caches (one slot per unit)
-            // to avoid race conditions in Parallel.For
+            // to avoid race conditions in Parallel.For. F16 caches also use a float scratch
+            // per unit: one widening pass serves every query head in the GQA group (and every
+            // query row in prefill) before the regular float flash-attention kernel runs.
+            bool f16Cache = cache is { IsQuantized: true } && cache.QuantKind == QuantDType.F16;
             Tensor<float>? allTempK = null;
             Tensor<float>? allTempV = null;
-            if (cache is not { IsContiguous: true })
+            if (cache is not { IsContiguous: true } || f16Cache)
             {
                 allTempK = workspace != null
                     ? workspace.Rent<float>([units, effectiveKvLen, headDim])
@@ -629,7 +649,20 @@ namespace SharpMind.Model.Layers.Attention;
                     // Per-head pointers into the query and output buffers.
                     float AlibiFor(int h) => PositionalEncoder is AlibiEncoder alibi ? alibi.Slopes[h] : 0f;
 
-                    if (cache is { IsQuantized: true })
+                    if (f16Cache)
+                    {
+                        float* pK = allTempK!.DataPtr + (long)u * effectiveKvLen * headDim;
+                        float* pV = allTempV!.DataPtr + (long)u * effectiveKvLen * headDim;
+                        F16KVCache.WidenRows(cache.GetQuantizedKeyPtr(b, 0, kvHead), pK, kvLen, headDim);
+                        F16KVCache.WidenRows(cache.GetQuantizedValuePtr(b, 0, kvHead), pV, kvLen, headDim);
+                        for (int h = hFirst; h < hFirst + hCount; h++)
+                        {
+                            float* pQ = qr.DataPtr + (long)(b * seqLen * numH + h) * headDim;
+                            float* pO = output.DataPtr + (long)(b * seqLen * qDim + h * headDim);
+                            ScaledDotProduct(pQ, pK, pV, pO, seqLen, kvLen, headDim, scale, causal, qStride, oStride, AlibiFor(h), windowSize);
+                        }
+                    }
+                    else if (cache is { IsQuantized: true })
                     {
                         byte* qK = cache.GetQuantizedKeyPtr(b, 0, kvHead);
                         byte* qV = cache.GetQuantizedValuePtr(b, 0, kvHead);

@@ -906,6 +906,194 @@ public static class AttentionKernels
         }
     }
 
+    // F16 KV cache (flash).
+    // Each key/value row is [headDim x IEEE-754 half], contiguous across positions
+    // within one head. The query and output stay float; WidenHalf8 converts eight
+    // half key/value elements to float lanes in one arithmetic step.
+
+    public static unsafe void ScaledDotProductFlashF16Scalar(
+        float* q, byte* kQuant, byte* vQuant, float* output,
+        int seqLen, int kvLen, int headDim, float scale, bool causal,
+        int qStride, int oStride, float alibiSlope, int windowSize)
+    {
+        if ((uint)headDim > FlashMaxHeadDim)
+            throw new ArgumentOutOfRangeException(nameof(headDim),
+                $"headDim {headDim} exceeds FlashMaxHeadDim {FlashMaxHeadDim}.");
+
+        ushort* kBase = (ushort*)kQuant;
+        ushort* vBase = (ushort*)vQuant;
+        float* tileScores = stackalloc float[FlashTileSize];
+        int queryBase = causal ? kvLen - seqLen : 0;
+
+        for (int i = 0; i < seqLen; i++)
+        {
+            float* qi = q + (long)i * qStride;
+            int absQPos = queryBase + i;
+            int kvOffset = 0;
+            int effKvLen = causal ? Math.Min(absQPos + 1, kvLen) : kvLen;
+            if (windowSize > 0) { kvOffset = Math.Max(0, absQPos - windowSize + 1); effKvLen -= kvOffset; }
+
+            float mMax = float.NegativeInfinity;
+            float lSum = 0f;
+            float* pO = output + (long)i * oStride;
+            for (int d = 0; d < headDim; d++) pO[d] = 0f;
+
+            for (int start = 0; start < effKvLen; start += FlashTileSize)
+            {
+                int end = Math.Min(start + FlashTileSize, effKvLen);
+                int tileLen = end - start;
+
+                float tileMax = float.NegativeInfinity;
+                for (int j = start; j < end; j++)
+                {
+                    ushort* kj = kBase + (long)(kvOffset + j) * headDim;
+                    double dot = 0;
+                    for (int d = 0; d < headDim; d++)
+                        dot += qi[d] * HalfToFloat_Scalar(kj[d]);
+                    float score = (float)dot * scale - alibiSlope * (absQPos - kvOffset - j);
+                    tileScores[j - start] = score;
+                    if (score > tileMax) tileMax = score;
+                }
+
+                float newMax = MathF.Max(mMax, tileMax);
+                float scaleOld = MathF.Exp(mMax - newMax);
+                float scaleNew = 0f;
+                for (int t = 0; t < tileLen; t++)
+                {
+                    tileScores[t] = MathF.Exp(tileScores[t] - newMax);
+                    scaleNew += tileScores[t];
+                }
+
+                float newL = scaleOld * lSum + scaleNew;
+                for (int d = 0; d < headDim; d++) pO[d] *= scaleOld;
+
+                for (int t = 0; t < tileLen; t++)
+                {
+                    ushort* vj = vBase + (long)(kvOffset + start + t) * headDim;
+                    float sm = tileScores[t];
+                    for (int d = 0; d < headDim; d++)
+                        pO[d] += sm * HalfToFloat_Scalar(vj[d]);
+                }
+
+                mMax = newMax;
+                lSum = newL;
+            }
+
+            if (lSum > 0f)
+                for (int d = 0; d < headDim; d++) pO[d] /= lSum;
+            else
+                for (int d = 0; d < headDim; d++) pO[d] = 0f;
+        }
+    }
+
+    public static unsafe void ScaledDotProductFlashF16AVX2(
+        float* q, byte* kQuant, byte* vQuant, float* output,
+        int seqLen, int kvLen, int headDim, float scale, bool causal,
+        int qStride, int oStride, float alibiSlope, int windowSize) =>
+        FlashF16Simd(q, kQuant, vQuant, output, seqLen, kvLen, headDim, scale, causal,
+            qStride, oStride, alibiSlope, windowSize, fused: false);
+
+    public static unsafe void ScaledDotProductFlashF16FMA(
+        float* q, byte* kQuant, byte* vQuant, float* output,
+        int seqLen, int kvLen, int headDim, float scale, bool causal,
+        int qStride, int oStride, float alibiSlope, int windowSize) =>
+        FlashF16Simd(q, kQuant, vQuant, output, seqLen, kvLen, headDim, scale, causal,
+            qStride, oStride, alibiSlope, windowSize, fused: true);
+
+    private static unsafe void FlashF16Simd(
+        float* q, byte* kQuant, byte* vQuant, float* output,
+        int seqLen, int kvLen, int headDim, float scale, bool causal,
+        int qStride, int oStride, float alibiSlope, int windowSize, bool fused)
+    {
+        if ((uint)headDim > FlashMaxHeadDim)
+            throw new ArgumentOutOfRangeException(nameof(headDim),
+                $"headDim {headDim} exceeds FlashMaxHeadDim {FlashMaxHeadDim}.");
+
+        ushort* kBase = (ushort*)kQuant;
+        ushort* vBase = (ushort*)vQuant;
+        float* tileScores = stackalloc float[FlashTileSize];
+        int queryBase = causal ? kvLen - seqLen : 0;
+
+        for (int i = 0; i < seqLen; i++)
+        {
+            float* qi = q + (long)i * qStride;
+            int absQPos = queryBase + i;
+            int kvOffset = 0;
+            int effKvLen = causal ? Math.Min(absQPos + 1, kvLen) : kvLen;
+            if (windowSize > 0) { kvOffset = Math.Max(0, absQPos - windowSize + 1); effKvLen -= kvOffset; }
+
+            float mMax = float.NegativeInfinity;
+            float lSum = 0f;
+            float* pO = output + (long)i * oStride;
+            for (int d = 0; d < headDim; d++) pO[d] = 0f;
+
+            for (int start = 0; start < effKvLen; start += FlashTileSize)
+            {
+                int end = Math.Min(start + FlashTileSize, effKvLen);
+                int tileLen = end - start;
+
+                float tileMax = float.NegativeInfinity;
+                for (int j = start; j < end; j++)
+                {
+                    ushort* kj = kBase + (long)(kvOffset + j) * headDim;
+                    var vacc = Vector256<float>.Zero;
+                    int d = 0;
+                    for (; d <= headDim - 8; d += 8)
+                    {
+                        var vk = WidenHalf8(kj + d);
+                        var vq = Vector256.LoadUnsafe(ref qi[d]);
+                        vacc = fused
+                            ? Fma.MultiplyAdd(vq, vk, vacc)
+                            : Avx.Add(vacc, Avx.Multiply(vq, vk));
+                    }
+                    float s = MathHelpers.HSum256_Avx(vacc);
+                    for (; d < headDim; d++) s += qi[d] * HalfToFloat_F16C(kj[d]);
+                    double dot = s;
+                    float score = (float)dot * scale - alibiSlope * (absQPos - kvOffset - j);
+                    tileScores[j - start] = score;
+                    if (score > tileMax) tileMax = score;
+                }
+
+                float newMax = MathF.Max(mMax, tileMax);
+                float scaleOld = MathF.Exp(mMax - newMax);
+                float scaleNew = 0f;
+                for (int t = 0; t < tileLen; t++)
+                {
+                    tileScores[t] = MathF.Exp(tileScores[t] - newMax);
+                    scaleNew += tileScores[t];
+                }
+
+                float newL = scaleOld * lSum + scaleNew;
+                for (int d = 0; d < headDim; d++) pO[d] *= scaleOld;
+
+                for (int t = 0; t < tileLen; t++)
+                {
+                    ushort* vj = vBase + (long)(kvOffset + start + t) * headDim;
+                    float sm = tileScores[t];
+                    var vSm = Vector256.Create(sm);
+                    int d = 0;
+                    for (; d <= headDim - 8; d += 8)
+                    {
+                        var vv = WidenHalf8(vj + d);
+                        var vOld = Vector256.LoadUnsafe(ref pO[d]);
+                        Vector256.StoreUnsafe(
+                            fused ? Fma.MultiplyAdd(vSm, vv, vOld) : Avx.Add(vOld, Avx.Multiply(vSm, vv)),
+                            ref pO[d]);
+                    }
+                    for (; d < headDim; d++) pO[d] += sm * HalfToFloat_F16C(vj[d]);
+                }
+
+                mMax = newMax;
+                lSum = newL;
+            }
+
+            if (lSum > 0f)
+                for (int d = 0; d < headDim; d++) pO[d] /= lSum;
+            else
+                for (int d = 0; d < headDim; d++) pO[d] = 0f;
+        }
+    }
+
     // ── int8 KV cache (flash) ──
     // Rows are Int8KVCache's: a value row is [float scale][headDim x int8], a key row is
     // [one float scale per Int8KVCache.KeyBlock values][headDim x int8], so the two step by different

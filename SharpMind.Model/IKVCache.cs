@@ -111,9 +111,16 @@ public interface IKVCache : IDisposable
                 WriteFloats(w, data);
                 break;
             case (int pos, byte[] k, byte[] v):
-                // Q8_0/Q4_0 block rows and int8 rows can be the same size (headDim 64: 2 x 34 = 4 + 64),
-                // so the tag carries the format and RestoreBytes refuses the other one.
-                w.Write(QuantKind == QuantDType.I8 ? (byte)4 : (byte)3);
+                // Q8_0/Q4_0 block rows, int8 rows and f16 rows can be the same size (headDim 64:
+                // 2 x 34 = 4 + 64 = 64 x 2), so the tag carries the format and RestoreBytes refuses
+                // a snapshot from a different cache format.
+                byte formatTag = QuantKind switch
+                {
+                    QuantDType.I8 => 4,
+                    QuantDType.F16 => 5,
+                    _ => 3
+                };
+                w.Write(formatTag);
                 w.Write(pos);
                 w.Write(k.Length);
                 w.Write(k);
@@ -161,8 +168,15 @@ public interface IKVCache : IDisposable
             }
             case 3: // QuantizedKVCache: (int, byte[], byte[])
             case 4: // Int8KVCache: (int, byte[], byte[])
+            case 5: // F16KVCache: (int, byte[], byte[])
             {
-                if ((tag == 4) != (QuantKind == QuantDType.I8))
+                byte expectedTag = QuantKind switch
+                {
+                    QuantDType.I8 => 4,
+                    QuantDType.F16 => 5,
+                    _ => 3
+                };
+                if (tag != expectedTag)
                     throw new InvalidDataException($"KVCache snapshot tag {tag} does not match this {QuantKind} cache.");
                 byte[] k = r.ReadBytes(r.ReadInt32());
                 byte[] v = r.ReadBytes(r.ReadInt32());

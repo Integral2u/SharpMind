@@ -8,6 +8,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Opt-in f16 KV cache** - `F16KVCache` stores keys and values as IEEE-754
+  half precision with the float cache's `[batch, kvHead, position, headDim]`
+  layout, ragged-row operations for `BatchedGenerator`, and a dedicated snapshot
+  tag. `AttentionLayer` widens each shared KV head into float scratch once (so
+  GQA groups and prefill rows reuse one conversion) and runs the existing float
+  flash-attention kernels; `F16KVCacherBuilder` is exposed through
+  `CacheStrategy.F16`, `HostedKvCache.F16` (`--kv-cache f16`), and
+  `GgufSmokeProbe` (`genbench` `standard+f16`, `bench ... f16kv`). f32 remains
+  the default: on the 4-thread 2200U host, decode was ~14% faster than f32 on
+  Llama-3.2-1B Q8_0 but slightly slower on Qwen2-0.5B Q8_0 and
+  Qwen2.5-3B Q4_K_M, and f16 rounding can flip greedy output at logit ties.
 - **Server/API prompt-lookup drafting** - `SharpMindServerOptions.PromptLookupDraft`
   (`--prompt-lookup`, `--prompt-lookup-draft <n>`, 1-16, default 6 when enabled)
   and the per-request `prompt_lookup` / `prompt_lookup_draft` extensions now

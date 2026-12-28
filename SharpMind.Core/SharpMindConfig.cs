@@ -24,6 +24,7 @@ public sealed record SharpMindConfig
     public const string KeyAttentionQ8 = "attention_q8";
     public const string KeyAttentionQ4 = "attention_q4";
     public const string KeyAttentionI8 = "attention_i8";
+    public const string KeyAttentionF16 = "attention_f16";
     public const string KeyFfn = "ffn";
     public const string KeyNorm = "norm";
     public const string KeyArch = "arch";
@@ -107,6 +108,17 @@ public sealed record SharpMindConfig
     public const string ValMqaFlashQ4_0Avx2 = "mqaflashq4_0avx2";
     public const string ValMqaFlashQ4_0Fma = "mqaflashq4_0fma";
     public const string ValMqaFlashQ4_0Scalar = "mqaflashq4_0scalar";
+
+    // F16 KV cache Attention Values
+    public const string ValMhaFlashF16Avx2 = "mhaflashf16avx2";
+    public const string ValMhaFlashF16Fma = "mhaflashf16fma";
+    public const string ValMhaFlashF16Scalar = "mhaflashf16scalar";
+    public const string ValGqaFlashF16Avx2 = "gqaflashf16avx2";
+    public const string ValGqaFlashF16Fma = "gqaflashf16fma";
+    public const string ValGqaFlashF16Scalar = "gqaflashf16scalar";
+    public const string ValMqaFlashF16Avx2 = "mqaflashf16avx2";
+    public const string ValMqaFlashF16Fma = "mqaflashf16fma";
+    public const string ValMqaFlashF16Scalar = "mqaflashf16scalar";
 
     // int8 KV cache Attention Values
     public const string ValMhaFlashI8Avx2 = "mhaflashi8avx2";

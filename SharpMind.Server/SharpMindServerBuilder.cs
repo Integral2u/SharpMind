@@ -16,6 +16,8 @@ public enum HostedKvCache
 {
     /// <summary>Flat pre-allocated buffer. Baseline and always safe.</summary>
     Standard,
+    /// <summary>Half-precision KV storage. Half the memory and bandwidth, near-lossless.</summary>
+    F16,
     /// <summary>Page/block allocation. Lower memory and often faster for many or growing sequences.</summary>
     Paged,
     /// <summary>Q8_0 cache. Lower memory, but may change greedy output; gate behind a quality check.</summary>

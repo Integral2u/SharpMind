@@ -63,6 +63,7 @@ public sealed class SessionFactory(SharpMindServerOptions options, PrefixCache p
             ? typeof(KVCacherBuilder)
             : _options.KvCache switch
             {
+                HostedKvCache.F16 => typeof(F16KVCacherBuilder),
                 HostedKvCache.Paged => typeof(PagedKVCacherBuilder),
                 HostedKvCache.QuantizedQ8_0 => typeof(QuantizedKVCacherBuilder),
                 HostedKvCache.Int8 => typeof(Int8KVCacherBuilder),
