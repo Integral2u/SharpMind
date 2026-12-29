@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.1.6.0] - 2026-12-29
+
 ### Added
 
 - **Continuous batching for hybrid/recurrent models** - `BatchedGenerator`
@@ -1447,7 +1449,8 @@ Initial release of SharpMind.
 - **Documentation and getting-started guides** — quick-start, compatibility matrix, and deep dives.
 - **JigSaw kernel dispatch** — pluggable hardware-specific kernel variants selected at runtime without `if`/`switch` ladders.
 
-[Unreleased]: https://github.com/Integral2u/SharpMind/compare/v1.1.5.0...HEAD
+[Unreleased]: https://github.com/Integral2u/SharpMind/compare/v1.1.6.0...HEAD
+[1.1.6.0]: https://github.com/Integral2u/SharpMind/compare/v1.1.5.0...v1.1.6.0
 [1.1.5.0]: https://github.com/Integral2u/SharpMind/compare/v1.1.4.0...v1.1.5.0
 [1.1.4.0]: https://github.com/Integral2u/SharpMind/compare/v1.1.3.0...v1.1.4.0
 [1.1.3.0]: https://github.com/Integral2u/SharpMind/compare/v1.1.2.0...v1.1.3.0
