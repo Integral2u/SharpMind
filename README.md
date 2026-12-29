@@ -174,13 +174,14 @@ void Response(ChatStreamEntry entry) => Console.Write(entry.Token);
 
 ## Compatibility matrix
 
-Validated across two independent runs against 15 model/architecture/quantization combinations, plus single-run validations of the Mixture-of-Experts and Qwen3.5 hybrid paths (marked \* below). "Runs clean" means the model loaded, built a transformer, and completed all five benchmark prompts with no exceptions or crashes — it is **not** a quality claim; output coherence varies a lot by model size and quant level, which is expected and not specific to SharpMind.
+Validated across releases against the model/architecture/quantization combinations below. Rows without a star completed repeated benchmark runs (load, build a transformer, and all five benchmark prompts with no exceptions); rows marked \* are single-run smoke checks. "Runs clean" is **not** a quality claim; output coherence varies a lot by model size and quant level, which is expected and not specific to SharpMind.
 
-| Architecture | Model | Quant | Runs clean (both runs) |
+| Architecture | Model | Quant | Runs clean |
 |---|---|---|---|
 | Gemma (function-calling variant) | functiongemma-270m-it | Q8_0 | ✅ |
 | Gemma 3 | gemma-3-270m-it | Q8_0 | ✅ |
 | Gemma 3 | gemma-3-270m-it | Q4_K_M | ✅ |
+| Gemma 3 | gemma-3-1b-it | Q4_K_M | ✅ * |
 | Gemma 4 | gemma-4-E4B-it | Q4_0 | ✅ (1.0.9.0) |
 | SmolLM2 | SmolLM2-135M-Instruct | Q4_K_M | ✅ |
 | SmolLM | SmolLM-135M | Q4_K_M | ✅ |
@@ -189,6 +190,7 @@ Validated across two independent runs against 15 model/architecture/quantization
 | Qwen2 (instruct) | qwen2-0.5b-instruct | Q8_0 | ✅ |
 | Qwen2.5 (instruct) | qwen2.5-1.5b-instruct | Q8_0 | ✅ |
 | Qwen3 | Qwen3-0.6B | Q8_0 | ✅ |
+| Qwen3 (instruct) | Qwen3-1.7B | Q4_K_M | ✅ * |
 | DeepSeek-R1-Distill-Qwen | DeepSeek-R1-Distill-Qwen-1.5B | Q3_K_M | ✅ |
 | DeepSeek-R1-Distill-Qwen | DeepSeek-R1-Distill-Qwen-1.5B | Q8_0 | ✅ |
 | TinyLlama | tinyllama-1.1b-chat-v1.0 | Q8_0 | ✅ |
@@ -200,6 +202,8 @@ Validated across two independent runs against 15 model/architecture/quantization
 | LFM3 (tri-hybrid) | LFM3-1.7B | Q8_0 | ✅ * |
 | Qwen3.5 (hybrid Gated DeltaNet) | Qwen3.5-0.8B | Q8_0 | ✅ * |
 | Qwen3.5 (hybrid Gated DeltaNet) | Qwen3.5-0.8B | Q4_K_S | ✅ * |
+| Qwen3.5 (hybrid Gated DeltaNet) | Qwen3.5-4B | Q4_K_M | ✅ * |
+| Qwen3.5 (hybrid Gated DeltaNet) | Qwen3.5-4B | Q8_0 | ✅ * |
 | MiniCPM-V (Qwen3.5 text backbone) | MiniCPM-V-4_6 | Q8_0 | ✅ * |
 | Qwen1.5 MoE (60 experts) | Qwen1.5-MoE-A2.7B | Q2_K | ✅ * |
 
@@ -208,6 +212,8 @@ _Tested on: **AMD Ryzen 3 2200U (2C/4T, 2.5GHz base) w/ Radeon Vega Mobile Graph
 _* Single-run validations, not part of the two-run set above: the Mixture-of-Experts path is new in 1.0.8.0, and the Qwen3.5/MiniCPM-V text-backbone rows are smoke checks added in 1.0.9.0. It loads and generates without errors, but MoE throughput on a CPU is low — about **0.4 tokens/s of decode** on the machine above, which is 5.6–6.3× faster than the 0.08 tokens/s it managed before the kernel work in this release (see [Performance](#performance)). Every token still runs only its top-4 of 60 experts plus the shared expert, so cost tracks FLOPs rather than resident weight size, and the whole 5.5 GB of expert weights is held in memory for the life of the model (`LoadMode.Full`, the default; see [Streaming model loading](#streaming-model-loading-loadmodestreaming))._
 
 _* LFM3-1.7B was added in 1.1.1.0 as a single-run text smoke check. The tri-hybrid layer map resolves as **13 short-conv / 5 sliding-window / 6 global** blocks and the per-head `attn_gate` is applied. A templated smoke run answers a simple arithmetic prompt coherently (2+2 -> 4); broader quality evaluation is still pending. The LFM3-VL and LFM3-Audio variants have their own `mmproj` runtimes, ZONOS3-Mini has a native 44.1 kHz TTS runtime, and Nemotron `asr` checkpoints run through the native FastConformer-RNNT runtime; see [Multimodal and speech status](#multimodal-and-speech-status) below._
+
+_* Added in 1.1.6: `Qwen3-1.7B-Q4_K_M` (about 7.3 tok/s decode on the 2200U host, with clean Qwen strict-schema tool calls) and `gemma-3-1b-it-Q4_K_M` (about 9.0 tok/s; coherent prose, but malformed tool-call arguments against strict schemas). `Qwen3.5-4B-Q4_K_M` and `Qwen3.5-4B-Q8_0` are dense hybrid Gated DeltaNet + attention models (not MoE); both load and generate at roughly 1 tok/s on the 2200U host. Hybrid/recurrent batch support was validated separately on `Qwen3.5-0.8B` (`batchbench`: 13.86 tok/s at batch 1, 16.19 tok/s at batch 4)._
 
 ### Multimodal and speech status
 
@@ -283,26 +289,31 @@ The Speech panel in Studio prints the resolved runtime, sample rate and projecto
 
 All of the numbers in this section come from one machine — the **AMD Ryzen 3 2200U (2C/4T, 2.5 GHz, 12 GB RAM)** named under the compatibility matrix. Treat them as a baseline for that class of hardware, not an absolute; re-run against your own. Model *loading* is covered separately under [Parallel full loading](#parallel-full-loading) (2.24× aggregate speedup over the sequential loader); everything below is about *decode*.
 
-### Cross-engine session comparison (2026-10-10)
+### Cross-engine decode comparison (2026-12-27)
 
-SharpMind exists so other projects can run GGUF inference with no native libs, no runtime installs and no ecosystem to set up — a managed dependency, nothing more. The bar was "loads a model and isn't embarrassing." Head-to-head against llama.cpp (`llama-server`) and dotLLM it turned out better than that, so the numbers are kept honest here rather than flattering. Same raw prompt `What is the capital of France?` to every engine — no chat template (llama-server `/completion` and `dotllm run -p` take the prompt raw; SharpMind tokenizes it directly). Greedy (temperature 0), 64 generated tokens, 4 threads, float KV cache, one warmup run discarded, best-of-3, engines interleaved per model on the same host. Load differs per engine by construction: SharpMind = `CreateWeights` + `InitializeWeights` + `CreateTransformer` in a fresh .NET process (cold JIT); llama.cpp = wall time from `llama-server` start to `/health` ok; dotLLM = the `load_ms` its run summary reports. dotLLM supports only Llama/Mistral/Phi/Qwen/DeepSeek architectures and no K-quants below Q4_K, so the gemma-3 and Qwen1.5-MoE cells are n/a.
+SharpMind exists so other projects can run GGUF inference with no native libs, no runtime installs and no ecosystem to set up — a managed dependency, nothing more. The bar is "loads a model and isn't embarrassing", and the comparison below keeps the numbers honest rather than flattering. The harness is `scripts/compare-engines.ps1`: it runs each engine against the same local GGUF files, interleaves and rotates engine order across repetitions, and records the median. Ranked models must load in **every** requested engine; models an engine cannot load (for example Gemma 3 and Qwen3.5, which dotLLM rejects) are reported only under `-Coverage`.
 
-| Model | Engine | Load (s) | TTFT (s) | Decode (tok/s) |
-|---|---|---|---|---|
-| qwen2-0.5B Q8_0 | SharpMind | 6.2 | 0.29 | 14.56 |
-| | llama.cpp | 3.9 | 0.11 | 14.24 |
-| | dotLLM | 2.0 | 1.36 | 5.74 |
-| Llama-3.2-1B Q8_0 | SharpMind | 32.1 | 1.22 | 3.69 |
-| | llama.cpp | 7.7 | 0.17 | 5.02 |
-| | dotLLM | 3.3 | 2.85 | 3.23 |
-| gemma-3-270m Q8_0 | SharpMind | 3.1 | 0.10 | 18.52 |
-| | llama.cpp | 5.2 | 0.13 | 20.28 |
-| | dotLLM | — | — | — |
-| Qwen1.5-MoE-2.7B Q2_K | SharpMind | 102.4 | 13.44 | 0.61 |
-| | llama.cpp | 21.7 | 0.25 | 3.88 |
-| | dotLLM | — | — | — |
+Setup: Ryzen 3 2200U (2C/4T), 12 GB RAM, Windows 10, CPU only, 4 threads, greedy decoding, raw prompt `The capital of France is` (no chat template), 16 warmup tokens, 3 rotated repetitions. 0.1–1.1B models measured 64 tokens; slower 1.5–3B models measured 32 tokens. SharpMind ran full resident weights with its default f32 KV cache, llama.cpp ran `llama-bench` with its default f16 KV (and measures decode only, without prompt prefill), and dotLLM ran with f32 KV. All numbers are decode tokens/s (median).
 
-A dependency-free C# engine that wins some metrics and matches the OG llama.cpp on others: decode edge on qwen2 (14.56 vs 14.24 tok/s), time-to-first-token cut ~30% on gemma-3 (0.10 vs 0.13 s), load cut ~40% (3.1 vs 5.2 s), and int8-KV decode at 24.1 tok/s against llama.cpp's 20.3 — with the MoE the one honest 6× loss (0.61 vs 3.88), which is FLOP starvation on 4 threads and expected. Managed code in respectable company, and if "no native installs" is your constraint, the performance you give up for it is small.
+| Model | Tokens | SharpMind | llama.cpp | dotLLM |
+|---|---:|---:|---:|---:|
+| SmolLM2-135M Q4_K_M | 64 | 15.84 | 32.25 | 16.47 |
+| Qwen2-0.5B Q4_K_M | 64 | 15.20 | 12.60 | 6.70 |
+| Qwen2.5-0.5B Q8_0 | 64 | 11.08 | 11.07 | 6.86 |
+| Qwen3-0.6B Q8_0 | 64 | 9.98 | 9.80 | 6.91 |
+| TinyLlama-1.1B Q4_K_M | 64 | 6.53 | 9.09 | 3.59 |
+| DeepSeek-R1-1.5B Q8_0 | 32 | 5.09 | 4.08 | 2.49 |
+| Phi-3-mini Q4 | 32 | 2.08 | 2.71 | 1.09 |
+| Qwen2.5-1.5B Q8_0 | 32 | 4.56 | 5.32 | 3.32 |
+| Qwen2.5-1.5B F16 | 32 | 1.18 | 2.03 | 0.97 |
+| Qwen2.5-3B Q4_K_M | 32 | 2.68 | 3.92 | 1.29 |
+
+SharpMind is competitive rather than uniformly ahead: it leads on `Qwen2-0.5B Q4_K_M` (15.20 vs 12.60 tok/s) and is neck-and-neck on `Qwen2.5-0.5B Q8_0` and `Qwen3-0.6B Q8_0`, but trails llama.cpp on memory-bound F16 and on the larger 1.1–3B models. It beats dotLLM on every model all three engines can load; dotLLM supports fewer architectures and quant types, which is why the ranked suite is restricted. The 2C/4T laptop host is noisy, so treat ranges as part of the result and re-run the harness on your own hardware:
+
+```powershell
+powershell scripts/compare-engines.ps1
+powershell scripts/compare-engines.ps1 -Coverage   # also run models dotLLM cannot load, reported separately
+```
 
 ### Quantized decode kernels
 
@@ -381,7 +392,7 @@ On the 4-thread 2200U, chunk sweeps put the wide kernels at 4-8 chunks; the prod
 | `Speculative` | 28.7 – 30.8 | Compatibility alias for `StandardGenerator`; real multi-token decoding comes from MTP or prompt lookup |
 | `Medusa` | 6.2 – 6.5 | This run used random heads. Set `CalibrationSamples` and `CalibrationPrompt` on `MedusaGeneratorBuilder` before decoding; see [Decoding strategies](#decoding-strategies) |
 
-The KV-cache strategy moves throughput by less than ±10% here — choose it for memory footprint and concurrent sequences, not speed.
+The KV-cache strategy moves throughput by less than ±10% here — choose it for memory footprint and concurrent sequences, not speed. `F16` (opt-in, 1.1.6) halves KV memory but its decode speed is model-dependent on this CPU: about 14% faster than f32 on Llama-3.2-1B Q8_0, slower on Qwen2-0.5B Q8_0 and Qwen2.5-3B Q4_K_M. f32 stays the default, and f16 rounding can flip greedy output at logit ties.
 
 ### End-to-end throughput
 
@@ -811,14 +822,37 @@ you> /stop                    # shut down the service and exit
 
 | Flag | Description |
 |---|---|
-| `--models <path>` | Directory containing `.gguf` model files (default: `~/SharpMind/Models`) |
+| `--models-dir, --models <path>` | Directory containing `.gguf` model files (default: `~/SharpMind/Models`) |
+| `--catalog <path>` | JSON model catalog: per-tier models, limits, low/medium/max presets, and TTS voices; served at `/v1/catalog`. |
 | `--host <host>` | Hostname or IP to bind to (default: `localhost`) |
 | `--port <port>` | HTTP port to listen on (default: `11435`) |
 | `--model <names>` | Model(s) to preload at startup (comma-separated for multiple) |
+| `--calibrate` | Measure this host and model, write a reusable profile, and exit. |
+| `--profile-provider <name>` | Provider label stored in the calibrated profile key. |
+| `--profile-instance <name>` | Instance label stored in the calibrated profile key. |
+| `--profile-gpu <name>` | GPU label stored in the calibrated profile key (default `unknown`). |
+| `--calibrate-output <path>` | Write the calibrated profile JSON here. |
+| `--calibrate-report-url <url>` | POST the calibrated profile JSON to the director. |
+| `--calibrate-report-token <token>` | Bearer token for `--calibrate-report-url`. |
+| `--calibrate-p95-budget <ms>` | Latency ceiling for concurrency selection (default 4000). |
+| `--calibrate-memory-headroom <0..1>` | Maximum fraction of host memory the profile may use (default 0.70). |
 | `--stop` | Shut down a running service and exit |
-| `--nocli` | Process args, start service, then exit without REPL |
+| `--nocli` | Process args, start the service, then exit without REPL |
 | `--no-files` | Disable file IO for tool calls (read/write only) |
 | `--no-network` | Disable network IO for tool calls |
+| `--max-cache-len <n>` | Cap KV cache length in tokens (auto-capped by available memory when omitted). |
+| `--max-concurrent <n>` | Chat completions allowed to generate at once (default 1). |
+| `--max-queued <n>` | Requests allowed to wait behind that cap before returning 429 (default 32). |
+| `--prefix-cache-mb <n>` | Keep up to n MB of finished-request KV for the next turn of a conversation (default 0 = off). |
+| `--completion-batch-size <n>` | `/v1/completions` sequences decoded together per model; the KV budget is split across rows (default 8). |
+| `--no-chat-batching` | Give each chat request its own generator and KV cache instead of sharing the model's batch; keeps incremental per-turn KV reuse and the cross-request prefix cache. |
+| `--kv-cache <kind>` | KV cache for non-batched chat sessions: `standard` (default), `f16`, `paged`, `quantized-q8_0`, `int8`. `f16` halves KV memory with near-lossless precision; quantized/Int8 change outputs and need a quality check. Ignored while chat batching is on. |
+| `--generator <kind>` | Only `standard` is supported on the hosted server. |
+| `--api-key <key>` | Require this key (`Authorization: Bearer` or `X-Api-Key`) for shutdown/model-delete endpoints; the CLI also sends it with `--stop` and unload. |
+| `--mtp` | Use the model's MTP (NextN) draft head for chat and completion requests. No effect without an MTP head. |
+| `--mtp-tokens <n>` | MTP draft chain length, 1–8 (implies `--mtp`; default 4). |
+| `--prompt-lookup` | Prompt-lookup drafting for chat and completion requests (default draft length 6; output unchanged). |
+| `--prompt-lookup-draft <n>` | Prompt-lookup draft length, 1–16 (implies `--prompt-lookup`). |
 | `-h, --help` | Show help |
 
 ### API endpoints
