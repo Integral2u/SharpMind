@@ -6,6 +6,111 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.1.6.0] - 2026-12-29
+
+### Added
+
+- **Continuous batching for hybrid/recurrent models** - `BatchedGenerator`
+  no longer rejects recurrent or short-conv layers. It allocates per-row
+  `DeltaNetCache` / `ShortConvCache` state alongside attention KV caches;
+  `DeltaNetCache` and `ShortConvCache` now track per-row lengths and implement
+  `AdvanceRow`, `MoveRow`, and `ClearRow` (snapshots require uniform lengths),
+  while `DeltaNetLayer` and `ShortConvLayer` map `KVCacheRowView` rows into
+  per-row state and the short-conv kernels accept a row map. Prompt lookup and
+  MTP drafting stay disabled when a non-truncatable cache is present. This
+  makes Qwen3.5 hybrid and LFM2 short-conv models usable through the default
+  batched server paths; verified by synthetic hybrid/short-conv batching
+  tests against `StandardGenerator` and a `Qwen3.5-0.8B` batchbench run. The
+  batcher also budgets `ComputeMaxCacheLength` for `MaxBatch` rows when
+  `MaxSeqLen` is unset, matching the server's pre-divided per-row budget.
+- **Opt-in f16 KV cache** - `F16KVCache` stores keys and values as IEEE-754
+  half precision with the float cache's `[batch, kvHead, position, headDim]`
+  layout, ragged-row operations for `BatchedGenerator`, and a dedicated snapshot
+  tag. `AttentionLayer` widens each shared KV head into float scratch once (so
+  GQA groups and prefill rows reuse one conversion) and runs the existing float
+  flash-attention kernels; `F16KVCacherBuilder` is exposed through
+  `CacheStrategy.F16`, `HostedKvCache.F16` (`--kv-cache f16`), and
+  `GgufSmokeProbe` (`genbench` `standard+f16`, `bench ... f16kv`). f32 remains
+  the default: on the 4-thread 2200U host, decode was ~14% faster than f32 on
+  Llama-3.2-1B Q8_0 but slightly slower on Qwen2-0.5B Q8_0 and
+  Qwen2.5-3B Q4_K_M, and f16 rounding can flip greedy output at logit ties.
+- **Server/API prompt-lookup drafting** - `SharpMindServerOptions.PromptLookupDraft`
+  (`--prompt-lookup`, `--prompt-lookup-draft <n>`, 1-16, default 6 when enabled)
+  and the per-request `prompt_lookup` / `prompt_lookup_draft` extensions now
+  propagate to `/v1/completions`, batched `/v1/chat/completions`, and
+  non-batched chat sessions. `BatchedGenerator` now supports prompt-lookup
+  drafting per row: enabled rows propose their own draft lengths, rows with
+  lookup off or nothing to propose still decode one token in the same
+  `[count, 1+maxDrafts]` verification forward, and each row truncates its
+  unverified/padded cache columns after accepting the verified prefix. Output
+  stays identical to drafting off, `BatchedSequence.PromptLookupStats` reports
+  per-sequence forwards/drafted/accepted counts, and the server default remains
+  off.
+
+### Changed
+
+- **CPU decode: fused Q/K/V wide projection and low-allocation parallel dispatch** -
+  `AttentionLayer` now runs the attention input's Q/K/V projections in one fused
+  wide matmul (`FusedQkvWide`), quantizing the activation row once and issuing
+  one parallel dispatch across the three layouts (Q8_0, Q4_K, Q6_K and
+  WideByte) instead of three separate calls. Decode-hot wide matmuls and the
+  generic `DecodeParallel` path now use a small persistent worker pool
+  (`ParallelWork`) instead of allocating `Parallel.For` state per projection.
+  On Qwen2-0.5B Q8_0, `GgufSmokeProbe` decode allocation fell from ~386 KB/token
+  to ~95 KB/token (gen0 collections 12 -> 3 per 64 tokens) and the `stages`
+  matmul call count fell from 144 to 96 per token, with identical greedy output.
+  GPU paths are unchanged.
+- **Adaptive prefill chunking** - `Prefill.ForwardLastLogitsChunked` now resolves
+  its chunk length from the model's per-token workspace estimate and the
+  workspace's actual capacity (75% safety budget, capped at 128 tokens) instead
+  of a fixed 64. `BatchedGeneratorOptions.MaxChunkLength` defaults to 0 (adaptive;
+  a positive value remains an upper cap) and the batcher uses the same resolver.
+  Small and medium models prefill longer prompts in fewer chunks; non-contiguous
+  KV caches keep the conservative 64-token cap, and tight/custom workspaces
+  resolve smaller chunks rather than overflowing.
+- **DeltaNetLayer reuses per-token scratch** - Qwen3.5's hybrid Gated DeltaNet
+  layers allocated a fresh conv row (`2 * SsmKeyDim + SsmValueDim` floats), a
+  residual row and an output tensor on every decode step. The two scratch rows
+  are now per-layer buffers and the output is rented from the workspace. On
+  `Qwen3.5-2B-Q4_K_M`, decode allocation fell from ~588 KB/token to ~105 KB/token
+  (gen0 collections 10 -> 1 per 32 tokens), with identical greedy output.
+- **DeltaNet QKV+gate fusion** - `DeltaNetLayer` now runs its `attn_qkv` and
+  `attn_gate` projections through a shared `FusedWidePair` dispatch even when
+  their quant layouts differ (e.g. Q6_K qkv with Q4_K gate), quantizing the shared
+  input per layout and using one parallel dispatch. On `Qwen3.5-2B-Q4_K_M`, the
+  `stages` matmul count fell from 154 to 136 calls/token (one saved per recurrent
+  layer) and decode allocation dropped to ~90 KB/token with unchanged greedy output.
+- **Configurable CPU thread budget** - `ParallelWork.MaxThreads` (or the
+  `SHARPMIND_THREADS` environment variable) caps compute threads from 1 to
+  `Environment.ProcessorCount` without recreating the worker pool; chunk heuristics
+  and attention parallelism use the same budget, and concurrent fallback calls pass
+  it to `ParallelOptions`. Useful when inference shares a host with training.
+- **WideByte AVX2 activation quantization** - `WideByteWeights.QuantizeRow`
+  now uses the same AVX2 abs/max/convert/pack path as Q8_0/Q4_K/Q6_K (with a
+  scalar fallback), and small standalone WideByte matmuls keep their scratch on
+  the stack instead of renting `ArrayPool`. Helps Q4_0, Q2_K, Q3_K and IQ-format
+  models; the `Q8_0WideWeights.UsePairKernelForLargeOutput` diagnostic A/B knob
+  was measured slower on the Q8_0 vocabulary head and stays off by default.
+- **DeltaNet recurrence profiling** - `DecodeStage.DeltaNet` now separates the
+  Gated DeltaNet conv/state/gating recurrence from its projections in
+  `DecodeProfiler`/`GgufSmokeProbe stages`. On `Qwen3.5-2B Q4_K_M` the
+  recurrence measured ~6.6% of decode (~21 ms/token), with matmuls still ~61%;
+  parallelising the 16 value heads gave no measurable gain and was not kept.
+
+### Fixed
+
+- **Training loop safety** - `TrainLoop` rejects a non-finite loss or gradient
+  norm before the optimizer can persist NaN into the weights, logs failed
+  validation callbacks and best-checkpoint saves instead of swallowing them,
+  computes the gradient norm through the selected `TrainingOps` SIMD/scalar
+  kernels even when clipping is off, and keeps a cancelled partial accumulation
+  window out of the committed data cursor so resume replays it.
+- **Strict checkpoint and optimizer loading** - `Checkpoint.Load` and warm
+  restart now reject checkpoints that omit any model parameter, and
+  `AdamW.LoadState` reads the moment tensors with `ReadExactly` so a truncated
+  `optimizer.bin` fails with `InvalidDataException` instead of loading partial
+  state.
+
 ## [1.1.5.0] - 2026-12-23
 
 ### Added
@@ -1344,7 +1449,8 @@ Initial release of SharpMind.
 - **Documentation and getting-started guides** — quick-start, compatibility matrix, and deep dives.
 - **JigSaw kernel dispatch** — pluggable hardware-specific kernel variants selected at runtime without `if`/`switch` ladders.
 
-[Unreleased]: https://github.com/Integral2u/SharpMind/compare/v1.1.5.0...HEAD
+[Unreleased]: https://github.com/Integral2u/SharpMind/compare/v1.1.6.0...HEAD
+[1.1.6.0]: https://github.com/Integral2u/SharpMind/compare/v1.1.5.0...v1.1.6.0
 [1.1.5.0]: https://github.com/Integral2u/SharpMind/compare/v1.1.4.0...v1.1.5.0
 [1.1.4.0]: https://github.com/Integral2u/SharpMind/compare/v1.1.3.0...v1.1.4.0
 [1.1.3.0]: https://github.com/Integral2u/SharpMind/compare/v1.1.2.0...v1.1.3.0

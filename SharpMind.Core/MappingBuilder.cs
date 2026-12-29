@@ -40,6 +40,9 @@ public class MappingBuilder(HardwareTier hardware = HardwareTier.Auto)
         _mapping[SharpMindConfig.KeyAttentionI8] = string.IsNullOrEmpty(hw)
             ? $"{config.Attention.ToString().ToLowerInvariant()}flashi8scalar"
             : $"{config.Attention.ToString().ToLowerInvariant()}flashi8{hw}";
+        _mapping[SharpMindConfig.KeyAttentionF16] = string.IsNullOrEmpty(hw)
+            ? $"{config.Attention.ToString().ToLowerInvariant()}flashf16scalar"
+            : $"{config.Attention.ToString().ToLowerInvariant()}flashf16{hw}";
         _mapping[SharpMindConfig.KeyFfn] = config.Ffn.ToString().ToLowerInvariant();
         _mapping[SharpMindConfig.KeyLinear] = SharpMindConfig.ValLinearAuto;
         _mapping[SharpMindConfig.KeyLogit] = SharpMindConfig.ValLinearAuto;

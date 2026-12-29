@@ -108,14 +108,24 @@ public sealed class TrainLoop
     /// <paramref name="progress"/> reports 0..1 after each optimizer step.
     /// <paramref name="onCheckpoint"/> is called with the full path of each
     /// saved checkpoint directory (rolling and final), after retention pruning.
+    /// <paramref name="log"/> receives non-fatal diagnostics such as a failed
+    /// validation callback or best-checkpoint save; when null they are written
+    /// to standard error instead of being swallowed.
     /// </summary>
     public async Task RunAsync(
         Action<TrainStepResult>? onStep            = null,
         IProgress<float>?        progress           = null,
         Action<string>?          onCheckpoint       = null,
         CancellationToken cancellationToken = default,
-        Func<int, EvalResult>?   evaluate           = null)
+        Func<int, EvalResult>?   evaluate           = null,
+        Action<string>?          log                = null)
     {
+        void Log(string message)
+        {
+            if (log is not null) log(message);
+            else Console.Error.WriteLine(message);
+        }
+
         int   startStep   = Math.Max(0, _config.StartStep);
         int   skipBatches = 0;
         long  priorTokens = 0;
@@ -190,21 +200,29 @@ public sealed class TrainLoop
                 skipBatches: skipBatches, cancellationToken: cancellationToken))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                batchesSeen++;
 
                 // Zero gradients at the start of each accumulation window
                 if (accumCount == 0) _optimizer.ZeroGrad();
 
                 var sw = System.Diagnostics.Stopwatch.StartNew();
 
-                // Forward pass
-                float batchLoss = ForwardBackward(batch, cancellationToken);
+                // Forward pass. A cancellation here abandons the partial
+                // accumulation window, so do not advance the committed data
+                // cursor until the optimizer step actually lands.
+                float batchLoss;
+                int batchTokens;
+                try
+                {
+                    batchLoss = ForwardBackward(batch, cancellationToken);
+                    batchTokens = batch.RealTokenCount;
+                }
+                finally
+                {
+                    batch.Dispose();
+                }
                 accumLoss += batchLoss;
-                int batchTokens = batch.RealTokenCount;
                 stepTokens += batchTokens;
-                tokensSeen += batchTokens;
                 accumCount++;
-                batch.Dispose();
 
                 // Optimizer step (after accumulation)
                 if (accumCount < _config.GradAccumSteps) continue;
@@ -216,14 +234,27 @@ public sealed class TrainLoop
                 // needs their mean, not their sum, or effective LR is K times too high.
                 Gradients.Scale(_parameters, 1f / accumCount);
 
-                float gradNorm = _config.GradClipNorm > 0f
-                    ? Gradients.ClipGlobalNorm(_parameters, _config.GradClipNorm)
-                    : 0f;
+                // Always compute the norm through the selected SIMD/scalar ops.
+                // With clipping off, +Infinity disables the rescale while still
+                // giving the finite-value guard the real gradient norm.
+                float maxNorm = _config.GradClipNorm > 0f
+                    ? _config.GradClipNorm
+                    : float.PositiveInfinity;
+                float gradNorm = Gradients.ClipGlobalNorm(_parameters, maxNorm, _ops);
+                float stepLoss = accumLoss / accumCount;
+
+                // One NaN/Inf in the loss or any gradient must never reach the
+                // optimizer: AdamW would persist NaN into every weight and all
+                // later rolling checkpoints.
+                if (!float.IsFinite(stepLoss) || !float.IsFinite(gradNorm))
+                    throw new InvalidOperationException(
+                        $"Non-finite loss or gradient at step {step + 1}");
 
                 _optimizer.Update();
 
                 step++;
-                float stepLoss = accumLoss / accumCount;
+                batchesSeen += accumCount;
+                tokensSeen += stepTokens;
                 accumLoss  = 0f;
                 accumCount = 0;
                 sw.Stop();
@@ -239,14 +270,20 @@ public sealed class TrainLoop
                         var evalRes = evaluate(step);
                         valLoss = evalRes.Loss;
                     }
-                    catch
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
                     {
                         valLoss = null;
+                        Log($"Validation failed at step {step}: {ex.GetType().Name}: {ex.Message}");
                     }
                 }
 
                 if (valLoss.HasValue && float.IsFinite(valLoss.Value) && valLoss.Value < bestValLoss)
                 {
+                    float previousBest = bestValLoss;
                     bestValLoss = valLoss.Value;
                     try
                     {
@@ -254,8 +291,11 @@ public sealed class TrainLoop
                         Checkpoint.Save(bestDir, _parameters, _optimizer, step, stepLoss, extra: Extra(valLoss));
                         onCheckpoint?.Invoke(bestDir);
                     }
-                    catch
+                    catch (Exception ex)
                     {
+                        bestValLoss = previousBest;
+                        Log($"Could not save best checkpoint at step {step}: " +
+                            $"{ex.GetType().Name}: {ex.Message}");
                     }
                 }
 

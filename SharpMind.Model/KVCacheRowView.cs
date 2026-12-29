@@ -84,6 +84,9 @@ public sealed class KVCacheRowView(IKVCache parent) : IRowPositionedKvCache
 
     public int LengthForRow(int row) => _parent.LengthForRow(_rows[row]);
 
+    /// <summary>Maps one view row back to its parent cache row.</summary>
+    public int GetParentRow(int viewRow) => _rows[viewRow];
+
     /// <summary>Rows are dense from position 0 and are never trimmed while in a view.</summary>
     public int PositionForRow(int row) => _explicitPositions ? _positions[row] : LengthForRow(row);
 

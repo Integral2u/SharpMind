@@ -4,6 +4,7 @@ using SharpMind.Core;
 using SharpMind.Core.Embeddings;
 using SharpMind.Core.Quantization;
 using SharpMind.Core.Tensors;
+using SharpMind.Core.Threading;
 using SharpMind.Core.Training;
 using SharpMind.Model.Config;
 
@@ -41,6 +42,9 @@ namespace SharpMind.Model.Layers.Attention;
         private Tensor<float>? _qScale;
         private readonly bool _gatedOutput;
         private readonly LinearLayer? _headGate;
+        private FusedQkvWide? _fusedQkv;
+        private bool _fusedQkvTried;
+        private readonly Lock _fusedLock = new();
         private bool _disposed;
 
     // Multi-head Latent Attention (DeepSeek V2/V3, Moonlight).
@@ -94,6 +98,20 @@ namespace SharpMind.Model.Layers.Attention;
         int seqLen, int kvLen, int headDim, float scale, bool causal,
         int qStride, int oStride, float alibiSlope, int windowSize);
 
+    [PuzzleCornerPiece(SharpMindConfig.KeyAttentionF16,
+        SharpMindConfig.ValMhaFlashF16Avx2, NS + "." + nameof(AttentionKernels.ScaledDotProductFlashF16AVX2),
+        SharpMindConfig.ValMhaFlashF16Fma, NS + "." + nameof(AttentionKernels.ScaledDotProductFlashF16FMA),
+        SharpMindConfig.ValMhaFlashF16Scalar, NS + "." + nameof(AttentionKernels.ScaledDotProductFlashF16Scalar),
+        SharpMindConfig.ValGqaFlashF16Avx2, NS + "." + nameof(AttentionKernels.ScaledDotProductFlashF16AVX2),
+        SharpMindConfig.ValGqaFlashF16Fma, NS + "." + nameof(AttentionKernels.ScaledDotProductFlashF16FMA),
+        SharpMindConfig.ValGqaFlashF16Scalar, NS + "." + nameof(AttentionKernels.ScaledDotProductFlashF16Scalar),
+        SharpMindConfig.ValMqaFlashF16Avx2, NS + "." + nameof(AttentionKernels.ScaledDotProductFlashF16AVX2),
+        SharpMindConfig.ValMqaFlashF16Fma, NS + "." + nameof(AttentionKernels.ScaledDotProductFlashF16FMA),
+        SharpMindConfig.ValMqaFlashF16Scalar, NS + "." + nameof(AttentionKernels.ScaledDotProductFlashF16Scalar))]
+    public abstract unsafe void ScaledDotProductF16(float* q, byte* kQuant, byte* vQuant, float* output,
+        int seqLen, int kvLen, int headDim, float scale, bool causal,
+        int qStride, int oStride, float alibiSlope, int windowSize);
+
     [PuzzleCornerPiece(SharpMindConfig.KeyAttentionI8,
         SharpMindConfig.ValMhaFlashI8Avx2, NS + "." + nameof(AttentionKernels.ScaledDotProductFlashI8AVX2),
         SharpMindConfig.ValMhaFlashI8Fma, NS + "." + nameof(AttentionKernels.ScaledDotProductFlashI8FMA),
@@ -120,6 +138,9 @@ namespace SharpMind.Model.Layers.Attention;
                 break;
             case QuantDType.Q8_0:
                 ScaledDotProductQ8_0(q, kQuant, vQuant, output, seqLen, kvLen, headDim, scale, causal, qStride, oStride, alibiSlope, windowSize);
+                break;
+            case QuantDType.F16:
+                ScaledDotProductF16(q, kQuant, vQuant, output, seqLen, kvLen, headDim, scale, causal, qStride, oStride, alibiSlope, windowSize);
                 break;
             case QuantDType.I8:
                 ScaledDotProductI8(q, kQuant, vQuant, output, seqLen, kvLen, headDim, scale, causal, qStride, oStride, alibiSlope, windowSize);
@@ -265,6 +286,7 @@ namespace SharpMind.Model.Layers.Attention;
 
     public void SetWeights(TransformerWeights.BlockWeights weights)
     {
+        InvalidateFusedQkv();
         // Restore individual Q/K/V layers for fast quantized forward path
         if (weights.Wq != null) Wq.ReplaceWeights(weights.Wq, weights.WqBias);
         else if (weights.WqBias != null) Wq.ReplaceBias(weights.WqBias);
@@ -470,13 +492,35 @@ namespace SharpMind.Model.Layers.Attention;
         // attn_q emits [query | gate] interleaved per head. Split it back into the
         // query (which goes through Q-norm/RoPE/attention) and the gate (applied by
         // sigmoid to the attention result before the output projection).
-        using var qProjected = Wq.Forward(x, workspace);
+        Tensor<float> qProjected;
+        Tensor<float> k;
+        Tensor<float> v;
+        if (!TryFusedQkv(x, workspace, batch, seqLen, out qProjected, out k, out v))
+        {
+            qProjected = Wq.Forward(x, workspace);
+            Tensor<float>? kTmp = null, vTmp = null;
+            try
+            {
+                kTmp = Wk.Forward(x, workspace);
+                vTmp = Wv.Forward(x, workspace);
+            }
+            catch
+            {
+                qProjected.Dispose();
+                kTmp?.Dispose();
+                vTmp?.Dispose();
+                throw;
+            }
+            k = kTmp!;
+            v = vTmp!;
+        }
+        using var qProjectedOwner = qProjected;
+        using var kOwner = k;
+        using var vOwner = v;
         using var qSplit = _gatedOutput
             ? SliceInterleavedHeads(qProjected, batch, seqLen, numH, headDim)
             : null;
         Tensor<float> q = qSplit ?? qProjected;
-        using var k = Wk.Forward(x, workspace);
-        using var v = Wv.Forward(x, workspace);
 
         // gemma4 RMS-normalises the value vectors (no learned weight) before they
         // are cached. Reshape to [batch*seqLen*numKv, headDim] so the norm acts
@@ -558,10 +602,13 @@ namespace SharpMind.Model.Layers.Attention;
             int units = grouped ? batch * numKv : totalHeads;
 
             // Pre-allocate temporary buffers for non-contiguous caches (one slot per unit)
-            // to avoid race conditions in Parallel.For
+            // to avoid race conditions in Parallel.For. F16 caches also use a float scratch
+            // per unit: one widening pass serves every query head in the GQA group (and every
+            // query row in prefill) before the regular float flash-attention kernel runs.
+            bool f16Cache = cache is { IsQuantized: true } && cache.QuantKind == QuantDType.F16;
             Tensor<float>? allTempK = null;
             Tensor<float>? allTempV = null;
-            if (cache is not { IsContiguous: true })
+            if (cache is not { IsContiguous: true } || f16Cache)
             {
                 allTempK = workspace != null
                     ? workspace.Rent<float>([units, effectiveKvLen, headDim])
@@ -602,7 +649,20 @@ namespace SharpMind.Model.Layers.Attention;
                     // Per-head pointers into the query and output buffers.
                     float AlibiFor(int h) => PositionalEncoder is AlibiEncoder alibi ? alibi.Slopes[h] : 0f;
 
-                    if (cache is { IsQuantized: true })
+                    if (f16Cache)
+                    {
+                        float* pK = allTempK!.DataPtr + (long)u * effectiveKvLen * headDim;
+                        float* pV = allTempV!.DataPtr + (long)u * effectiveKvLen * headDim;
+                        F16KVCache.WidenRows(cache.GetQuantizedKeyPtr(b, 0, kvHead), pK, kvLen, headDim);
+                        F16KVCache.WidenRows(cache.GetQuantizedValuePtr(b, 0, kvHead), pV, kvLen, headDim);
+                        for (int h = hFirst; h < hFirst + hCount; h++)
+                        {
+                            float* pQ = qr.DataPtr + (long)(b * seqLen * numH + h) * headDim;
+                            float* pO = output.DataPtr + (long)(b * seqLen * qDim + h * headDim);
+                            ScaledDotProduct(pQ, pK, pV, pO, seqLen, kvLen, headDim, scale, causal, qStride, oStride, AlibiFor(h), windowSize);
+                        }
+                    }
+                    else if (cache is { IsQuantized: true })
                     {
                         byte* qK = cache.GetQuantizedKeyPtr(b, 0, kvHead);
                         byte* qV = cache.GetQuantizedValuePtr(b, 0, kvHead);
@@ -691,7 +751,7 @@ namespace SharpMind.Model.Layers.Attention;
 
             if (units > 1 && attnWork >= MinWorkForParallelHeads)
             {
-                Parallel.For(0, units, DoUnit);
+                ParallelWork.For(0, units, DoUnit);
             }
             else
             {
@@ -1050,16 +1110,101 @@ namespace SharpMind.Model.Layers.Attention;
         if (_kvANorm != null) foreach (var p in _kvANorm.Parameters()) yield return p;
     }
 
+    private FusedQkvWide? GetFusedQkv()
+    {
+        var fused = Volatile.Read(ref _fusedQkv);
+        if (fused is not null) return fused;
+        lock (_fusedLock)
+        {
+            if (_fusedQkvTried) return _fusedQkv;
+            _fusedQkvTried = true;
+            if (Wq is InferenceLinearLayer q && Wk is InferenceLinearLayer k && Wv is InferenceLinearLayer v &&
+                q.QuantDtype == k.QuantDtype && q.QuantDtype == v.QuantDtype &&
+                q.TryPrepareWideFusion(out WideQkvPart qp) &&
+                k.TryPrepareWideFusion(out WideQkvPart kp) &&
+                v.TryPrepareWideFusion(out WideQkvPart vp))
+            {
+                _fusedQkv = FusedQkvWide.TryCreate(qp, kp, vp);
+            }
+            return _fusedQkv;
+        }
+    }
+
+    private void InvalidateFusedQkv()
+    {
+        lock (_fusedLock)
+        {
+            _fusedQkv = null;
+            _fusedQkvTried = false;
+        }
+    }
+
+    private unsafe bool TryFusedQkv(Tensor<float> x, Core.Memory.IWorkspace? workspace, int batch, int seqLen,
+        out Tensor<float> qOut, out Tensor<float> kOut, out Tensor<float> vOut)
+    {
+        qOut = null!;
+        kOut = null!;
+        vOut = null!;
+        var fused = GetFusedQkv();
+        if (fused is null || x.Shape[^1] != fused.InFeatures ||
+            Wq is not InferenceLinearLayer wq || Wk is not InferenceLinearLayer wk || Wv is not InferenceLinearLayer wv)
+            return false;
+
+        int m = batch * seqLen;
+        Tensor<float>? q = null, k = null, v = null;
+        try
+        {
+            q = RentOutput(workspace, batch, seqLen, wq.OutFeatures);
+            k = RentOutput(workspace, batch, seqLen, wk.OutFeatures);
+            v = RentOutput(workspace, batch, seqLen, wv.OutFeatures);
+            var tMatmul = DecodeProfiler.Begin();
+            var tKernel = DecodeProfiler.Begin();
+            fused.MatMul(x.DataPtr, q.DataPtr, k.DataPtr, v.DataPtr, m);
+            DecodeProfiler.Mark(DecodeStage.Kernel, tKernel);
+            wq.AddBiasIfPresent(q, m);
+            wk.AddBiasIfPresent(k, m);
+            wv.AddBiasIfPresent(v, m);
+            DecodeProfiler.Mark(DecodeStage.Matmul, tMatmul);
+        }
+        catch
+        {
+            q?.Dispose();
+            k?.Dispose();
+            v?.Dispose();
+            throw;
+        }
+
+        qOut = q;
+        kOut = k;
+        vOut = v;
+        return true;
+    }
+
+    private static Tensor<float> RentOutput(Core.Memory.IWorkspace? workspace, int batch, int seqLen, int dim)
+    {
+        if (workspace is not null)
+        {
+            Span<int> dims = stackalloc int[3];
+            dims[0] = batch;
+            dims[1] = seqLen;
+            dims[2] = dim;
+            return workspace.Rent<float>(dims);
+        }
+        return new Tensor<float>(batch, seqLen, dim);
+    }
+
     internal void PrebuildWide()
     {
         Wq.PrebuildWide();
         Wk.PrebuildWide();
         Wv.PrebuildWide();
         Wo.PrebuildWide();
+        _ = GetFusedQkv();
     }
 
     public void FreeFloatWeights()
     {
+        InvalidateFusedQkv();
         Wq.FreeFloatWeight();
         Wk.FreeFloatWeight();
         Wv.FreeFloatWeight();
@@ -1070,6 +1215,7 @@ namespace SharpMind.Model.Layers.Attention;
     /// rebuild it per token).</summary>
     internal void SuppressWide()
     {
+        InvalidateFusedQkv();
         if (Wq is InferenceLinearLayer q) q.SuppressWide();
         if (Wk is InferenceLinearLayer k) k.SuppressWide();
         if (Wv is InferenceLinearLayer v) v.SuppressWide();
@@ -1082,6 +1228,7 @@ namespace SharpMind.Model.Layers.Attention;
         if (_disposed) return;
         if (disposing)
         {
+            InvalidateFusedQkv();
             // These are LinearLayers, they will only dispose if they own the weights.
             Wq.Dispose(); Wk.Dispose(); Wv.Dispose(); Wo.Dispose();
             _headGate?.Dispose();

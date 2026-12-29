@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 
+using SharpMind.Core.Threading;
 namespace SharpMind.Core.Quantization;
 
 /// <summary>
@@ -524,7 +525,7 @@ public static partial class QuantizationKernels
         }
         else
         {
-            Parallel.For(0, M, row =>
+            ParallelWork.For(0, M, row =>
             {
                 float* pInRow = input + (long)row * K;
                 float* pOutRow = output + (long)row * N;

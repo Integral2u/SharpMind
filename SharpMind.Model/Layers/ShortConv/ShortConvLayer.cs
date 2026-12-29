@@ -28,6 +28,7 @@ public sealed class ShortConvLayer : IDisposable
     private Tensor<float> _kernel;        // [l_cache, HiddenDim] — always F32
     private bool _ownsKernel;
     private readonly Tensor<float> _fallbackState; // [1, l_cache-1, HiddenDim] for training / no-cache paths
+    private int[]? _rowMapScratch;
     private bool _disposed;
 
     public ShortConvLayer(ModelConfig config, QuantizationOps qOps,
@@ -147,25 +148,48 @@ public sealed class ShortConvLayer : IDisposable
         using var bx = RentOrNew(batch, seq, hidden, x.Rank, workspace);
         ShortConvKernels.ComputeGatedInput(projected, bx, rows, hidden);
 
+        KVCacheRowView? cacheView = cache as KVCacheRowView;
+        ShortConvCache? shortCache = cache as ShortConvCache
+            ?? (cacheView?.Parent as ShortConvCache);
+        if (cache is not null && shortCache is null)
+            throw new InvalidOperationException(
+                $"ShortConvLayer expects a ShortConvCache, got {cache.GetType().Name}.");
+        int[]? rowMap = null;
+        if (cacheView is not null)
+        {
+            if (batch > cacheView.Count)
+                throw new InvalidOperationException(
+                    $"ShortConv cache view maps {cacheView.Count} row(s) but this forward sees {batch}.");
+            if (_rowMapScratch is null || _rowMapScratch.Length < batch)
+                _rowMapScratch = new int[batch];
+            for (int b = 0; b < batch; b++)
+                _rowMapScratch[b] = cacheView.GetParentRow(b);
+            rowMap = _rowMapScratch;
+        }
+
+        var state = shortCache?.State ?? _fallbackState;
+        if (state.Shape[0] < batch)
+            throw new InvalidOperationException(
+                $"ShortConvCache holds {state.Shape[0]} sequence(s) but this forward sees {batch}.");
+
         // Advance the cache's position bookkeeping by the number of tokens processed
         // this step, mirroring how AttentionLayer advances its KV-cache length via
         // Update. Generators read _caches[0].Length as the RoPE position offset for
         // attention layers, so a short-conv layer in slot 0 must keep that length in
         // sync or every attention layer would process every token at position 0.
-        if (cache is ShortConvCache sc) sc.Advance(seq);
-
-        var state = (cache as ShortConvCache)?.State ?? _fallbackState;
-        if (state.Shape[0] < batch)
-            throw new InvalidOperationException(
-                $"ShortConvCache holds {state.Shape[0]} sequence(s) but this forward sees {batch}.");
+        if (shortCache is not null)
+        {
+            for (int b = 0; b < batch; b++)
+                shortCache.AdvanceRow(rowMap is null ? b : rowMap[b], seq);
+        }
 
         using var convOut = RentOrNew(batch, seq, hidden, x.Rank, workspace);
-        ShortConvKernels.ApplyConv(bx, state, _kernel, convOut, batch, seq, hidden, KernelRows);
+        ShortConvKernels.ApplyConv(bx, state, _kernel, convOut, batch, seq, hidden, KernelRows, rowMap);
         ShortConvKernels.ApplyOutputGate(projected, convOut, rows, hidden);
 
         // Roll the history forward: the last (l_cache - 1) gated rows are the
         // previous state for the next step.
-        ShortConvKernels.UpdateState(bx, state, batch, seq, hidden, StateRows);
+        ShortConvKernels.UpdateState(bx, state, batch, seq, hidden, StateRows, rowMap);
 
         return _wOut.Forward(convOut, workspace);
     }

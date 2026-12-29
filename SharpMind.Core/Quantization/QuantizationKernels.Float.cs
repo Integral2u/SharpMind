@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 
+using SharpMind.Core.Threading;
 namespace SharpMind.Core.Quantization;
 
 public static partial class QuantizationKernels
@@ -39,7 +40,7 @@ public static partial class QuantizationKernels
         else
         {
             float* w = (float*)rawWeights;
-            Parallel.For(0, M, row =>
+            ParallelWork.For(0, M, row =>
             {
                 float* pIn = input + (long)row * K;
                 float* pOut = output + (long)row * N;
@@ -86,7 +87,7 @@ public static partial class QuantizationKernels
         else
         {
             ushort* w = (ushort*)rawWeights;
-            Parallel.For(0, M, row =>
+            ParallelWork.For(0, M, row =>
             {
                 float* pIn = input + (long)row * K;
                 float* pOut = output + (long)row * N;
@@ -232,12 +233,12 @@ public static partial class QuantizationKernels
         // Same split as the F16 path: by column, 16-column quanta, so each thread
         // owns a contiguous span of every output row and no two threads share an
         // output cache line.
-        int target = Math.Max(1, N / Environment.ProcessorCount);
+        int target = Math.Max(1, N / ParallelWork.MaxThreads);
         int chunkSize = (target + 15) & ~15;
         int numChunks = (N + chunkSize - 1) / chunkSize;
 
         long inputAddr = (long)input, weightsAddr = (long)rawWeights, outputAddr = (long)output;
-        Parallel.For(0, numChunks, chunkIdx =>
+        ParallelWork.For(0, numChunks, chunkIdx =>
         {
             int colStart = chunkIdx * chunkSize;
             int colEnd = Math.Min(colStart + chunkSize, N);
@@ -441,12 +442,12 @@ public static partial class QuantizationKernels
         // span of every output row and the widening is amortised inside it.
         // Chunks are rounded to 16 columns — one 64-byte line of float output —
         // so two threads never write the same cache line.
-        int target = Math.Max(1, N / Environment.ProcessorCount);
+        int target = Math.Max(1, N / ParallelWork.MaxThreads);
         int chunkSize = (target + 15) & ~15;
         int numChunks = (N + chunkSize - 1) / chunkSize;
 
         long inputAddr = (long)input, weightsAddr = (long)rawWeights, outputAddr = (long)output;
-        Parallel.For(0, numChunks, chunkIdx =>
+        ParallelWork.For(0, numChunks, chunkIdx =>
         {
             int colStart = chunkIdx * chunkSize;
             int colEnd = Math.Min(colStart + chunkSize, N);
@@ -552,7 +553,7 @@ public static partial class QuantizationKernels
         else
         {
             ushort* w = (ushort*)rawWeights;
-            Parallel.For(0, M, row =>
+            ParallelWork.For(0, M, row =>
             {
                 float* pIn = input + (long)row * K;
                 float* pOut = output + (long)row * N;
@@ -590,12 +591,12 @@ public static partial class QuantizationKernels
             return;
         }
 
-        int target = Math.Max(1, N / Environment.ProcessorCount);
+        int target = Math.Max(1, N / ParallelWork.MaxThreads);
         int chunkSize = (target + 15) & ~15;
         int numChunks = (N + chunkSize - 1) / chunkSize;
 
         long inputAddr = (long)input, weightsAddr = (long)rawWeights, outputAddr = (long)output;
-        Parallel.For(0, numChunks, chunkIdx =>
+        ParallelWork.For(0, numChunks, chunkIdx =>
         {
             int colStart = chunkIdx * chunkSize;
             int colEnd = Math.Min(colStart + chunkSize, N);

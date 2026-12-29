@@ -575,6 +575,8 @@ public sealed class SharpMindService : IAsyncDisposable
                     MtpDraftTokens = request.MtpTokens is { } mtpTokens
                         ? Math.Clamp(mtpTokens, 1, GenerationConfig.MaxMtpDraftTokens)
                         : Options.MtpDraftTokens,
+                    PromptLookupDraft = Options.ResolvePromptLookupDraft(
+                        request.PromptLookup, request.PromptLookupDraft),
                 };
                 bool addBos = loaded.Tokenizer.BosId >= 0;
                 int index = 0;

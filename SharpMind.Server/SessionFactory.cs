@@ -63,6 +63,7 @@ public sealed class SessionFactory(SharpMindServerOptions options, PrefixCache p
             ? typeof(KVCacherBuilder)
             : _options.KvCache switch
             {
+                HostedKvCache.F16 => typeof(F16KVCacherBuilder),
                 HostedKvCache.Paged => typeof(PagedKVCacherBuilder),
                 HostedKvCache.QuantizedQ8_0 => typeof(QuantizedKVCacherBuilder),
                 HostedKvCache.Int8 => typeof(Int8KVCacherBuilder),
@@ -114,6 +115,7 @@ public sealed class SessionFactory(SharpMindServerOptions options, PrefixCache p
         OpenAiMapper.ApplyToSession(request, session);
         session.MtpDraft = request.Mtp ?? (request.MtpTokens is not null || _options.MtpDraft);
         if (request.MtpTokens is null) session.MtpDraftTokens = _options.MtpDraftTokens;
+        session.PromptLookupDraft = _options.ResolvePromptLookupDraft(request.PromptLookup, request.PromptLookupDraft);
 
         // Set context window.
         //

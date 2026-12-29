@@ -16,7 +16,7 @@ using System.Text.Json.Nodes;
 //
 //   dotnet run --project tools/GgufSmokeProbe -- meta <file>
 //   dotnet run --project tools/GgufSmokeProbe -- run  <file> ["prompt"] [maxTokens=24] [full] [resident] [topk]
-//   dotnet run --project tools/GgufSmokeProbe -- bench <file> ["prompt"] [warmup=16] [measure=64] [full] [resident] [serialmm] [nowide] [q4kbyte] [reps=3] [ids]
+//   dotnet run --project tools/GgufSmokeProbe -- bench <file> ["prompt"] [warmup=16] [measure=64] [full] [resident] [serialmm] [nowide] [q4kbyte] [f16kv] [reps=3] [ids]
 //   dotnet run --project tools/GgufSmokeProbe -- benchab <file> ["prompt"] [warmup=16] [measure=64] [full] [resident]
 //   dotnet run --project tools/GgufSmokeProbe -- batchbench <file> ["prompt"] [maxBatch=8] [tokens=16] [reps=3]
 //   dotnet run --project tools/GgufSmokeProbe -- mtpcheck <file> ["prompt"] [steps=64]
@@ -74,7 +74,7 @@ if (args.Length > 0 && args[0] == "widebytebench")
 
 if (args.Length < 2)
 {
-    Console.Error.WriteLine("usage: meta <file>   |   dump <file> [pattern]   |   bind <file>   |   fwd <file> [full] [resident]   |   fwdmulti <file> <promptfile> [single|...]   |   ref <file> [prompt]   |   run <file> [prompt] [maxTokens] [full] [resident] [topk] [serialmm]   |   bench <file> [prompt] [warmup] [measure] [full] [resident] [serialmm] [nowide] [q4kbyte] [reps=N] [ids]   |   benchab <file> [prompt] [warmup] [measure] [full] [resident]   |   stages <file> [prompt] [warmup] [measure] [full] [resident] [serialmm]   |   ttft <file> [prompt] [prebuild] [streaming] [resident] [serialmm]   |   widebench [K] [N] [iters]   |   q4kwidebench|q6kwidebench [K] [N] [iters] [chunks]   |   widebytebench [q4_0|q2_k|q4_k] [K] [N] [iters] [chunks] [nopair]   |   kbench <q2k|q3k|q4k|q5k|q6k|q8k|q4_0|q4_1|iq4nl|mxfp4|iq4xs|iq2xxs|iq2xs|iq3xxs|iq2s|iq3s|q5_0|q5_1|q8_0|q8_1|f32> [K] [N] [iters] [fma|avx2|scalar|arm64]");
+    Console.Error.WriteLine("usage: meta <file>   |   dump <file> [pattern]   |   bind <file>   |   fwd <file> [full] [resident]   |   fwdmulti <file> <promptfile> [single|...]   |   ref <file> [prompt]   |   run <file> [prompt] [maxTokens] [full] [resident] [topk] [serialmm]   |   bench <file> [prompt] [warmup] [measure] [full] [resident] [serialmm] [nowide] [q4kbyte] [f16kv] [reps=N] [ids]   |   benchab <file> [prompt] [warmup] [measure] [full] [resident]   |   stages <file> [prompt] [warmup] [measure] [full] [resident] [serialmm]   |   ttft <file> [prompt] [prebuild] [streaming] [resident] [serialmm]   |   widebench [K] [N] [iters]   |   q4kwidebench|q6kwidebench [K] [N] [iters] [chunks]   |   widebytebench [q4_0|q2_k|q4_k] [K] [N] [iters] [chunks] [nopair]   |   kbench <q2k|q3k|q4k|q5k|q6k|q8k|q4_0|q4_1|iq4nl|mxfp4|iq4xs|iq2xxs|iq2xs|iq3xxs|iq2s|iq3s|q5_0|q5_1|q8_0|q8_1|f32> [K] [N] [iters] [fma|avx2|scalar|arm64]");
     return 2;
 }
 
@@ -3350,6 +3350,19 @@ static async Task<int> RunGenBenchAsync(string path, string[] args)
 
     try
     {
+        await WarmAsync(new StandardGeneratorBuilder<F16KVCacherBuilder>(), Math.Max(32, warmup));
+        var f16 = await RunAsync(new StandardGeneratorBuilder<F16KVCacherBuilder>(), baseCfg);
+        Print("standard+f16", f16, standard.Ids);
+        if (!f16.Ids.SequenceEqual(standard.Ids))
+            Console.WriteLine("                   (f16 KV may diverge at a logit tie)");
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"  standard+f16     unsupported: {ex.GetType().Name}: {ex.Message}");
+    }
+
+    try
+    {
         await WarmAsync(new StandardGeneratorBuilder<Int8KVCacherBuilder>(), Math.Max(32, warmup));
         var int8 = await RunAsync(new StandardGeneratorBuilder<Int8KVCacherBuilder>(), baseCfg);
         Print("standard+int8", int8, standard.Ids);
@@ -3425,6 +3438,8 @@ static async Task<int> RunBenchAsync(string path, string[] args)
     bool serialMm = args.Any(a => a.Equals("serialmm", StringComparison.OrdinalIgnoreCase));
     bool noWide = args.Any(a => a.Equals("nowide", StringComparison.OrdinalIgnoreCase));
     bool q4kByte = args.Any(a => a.Equals("q4kbyte", StringComparison.OrdinalIgnoreCase));
+    bool headPair = args.Any(a => a.Equals("headpair", StringComparison.OrdinalIgnoreCase));
+    bool f16Kv = args.Any(a => a.Equals("f16kv", StringComparison.OrdinalIgnoreCase));
     bool printIds = args.Any(a => a.Equals("ids", StringComparison.OrdinalIgnoreCase));
     int reps = 3;
     int chunkOverride = 0;
@@ -3463,10 +3478,12 @@ static async Task<int> RunBenchAsync(string path, string[] args)
     bool oldWide = Q8_0WideWeights.Enabled;
     int oldChunks = Q8_0WideWeights.ParallelChunkOverride;
     bool oldQ4KByte = WideByteWeights.UseForQ4K;
+    bool oldHeadPair = Q8_0WideWeights.UsePairKernelForLargeOutput;
     try
     {
         if (noWide) Q8_0WideWeights.Enabled = false;
         Q8_0WideWeights.ParallelChunkOverride = chunkOverride;
+        Q8_0WideWeights.UsePairKernelForLargeOutput = headPair;
         WideByteWeights.UseForQ4K = q4kByte;
 
         var sharpConfig = modelConfig.ForModel();
@@ -3481,55 +3498,63 @@ static async Task<int> RunBenchAsync(string path, string[] args)
         var sample = new SamplingConfig { Temperature = 0f, TopK = 1 };
         var results = new List<(double Tps, double Ms, long AllocPerToken, int Steps, string Text, int[] Ids)>(reps);
 
-        for (int rep = 0; rep < reps; rep++)
+        async Task RunRepsAsync<TCache>() where TCache : IKVCacheBuilder, new()
         {
-            using var gen = new StandardGeneratorBuilder<KVCacherBuilder>()
-                .CreateGenerator(model, tokenizer, addBos: true, addEos: false, caches: null);
-            var genCfg = new GenerationConfig { MaxNewTokens = warmup + measure, Stream = true };
-
-            int consumed = 0;
-            long start = 0, allocStart = 0, mainStart = 0;
-            int gc0 = 0, gc1 = 0, gc2 = 0;
-            var text = new System.Text.StringBuilder();
-
-            await foreach (var frag in gen.GenerateAsync(prompt, sample, genCfg))
+            for (int rep = 0; rep < reps; rep++)
             {
-                consumed++;
-                if (consumed == warmup)
+                using var gen = new StandardGeneratorBuilder<TCache>()
+                    .CreateGenerator(model, tokenizer, addBos: true, addEos: false, caches: null);
+                var genCfg = new GenerationConfig { MaxNewTokens = warmup + measure, Stream = true };
+
+                int consumed = 0;
+                long start = 0, allocStart = 0;
+                int gc0 = 0, gc1 = 0, gc2 = 0;
+                var text = new System.Text.StringBuilder();
+
+                await foreach (var frag in gen.GenerateAsync(prompt, sample, genCfg))
                 {
-                    start = System.Diagnostics.Stopwatch.GetTimestamp();
-                    allocStart = GC.GetTotalAllocatedBytes();
-                    gc0 = GC.CollectionCount(0); gc1 = GC.CollectionCount(1); gc2 = GC.CollectionCount(2);
+                    consumed++;
+                    if (consumed == warmup)
+                    {
+                        start = System.Diagnostics.Stopwatch.GetTimestamp();
+                        allocStart = GC.GetTotalAllocatedBytes();
+                        gc0 = GC.CollectionCount(0); gc1 = GC.CollectionCount(1); gc2 = GC.CollectionCount(2);
+                    }
+                    else if (consumed > warmup)
+                    {
+                        text.Append(frag);
+                    }
+
+                    if (consumed == warmup + measure) break;
                 }
-                else if (consumed > warmup)
+
+                long end = System.Diagnostics.Stopwatch.GetTimestamp();
+                if (start == 0)
                 {
-                    text.Append(frag);
+                    Console.WriteLine($"BENCH rep={rep} ended before the {warmup}-token warm-up ({consumed} fragments); skipped");
+                    continue;
                 }
 
-                if (consumed == warmup + measure) break;
+                int steps = Math.Max(0, consumed - warmup);
+                if (steps == 0) continue;
+                double ms = (end - start) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                double tps = steps / (ms / 1000.0);
+                long allocPerToken = (GC.GetTotalAllocatedBytes() - allocStart) / steps;
+                int d0 = GC.CollectionCount(0) - gc0, d1 = GC.CollectionCount(1) - gc1, d2 = GC.CollectionCount(2) - gc2;
+                int[] ids = gen.CurrentGeneratedIds is { } all
+                    ? all.Skip(warmup).Take(steps).ToArray()
+                    : [];
+
+                results.Add((tps, ms, allocPerToken, steps, text.ToString(), ids));
+                Console.WriteLine($"BENCH rep={rep} {tps:F2} tok/s  {ms / steps:F2} ms/tok  {allocPerToken} B/tok  " +
+                                  $"gc gen0={d0} gen1={d1} gen2={d2}");
             }
-
-            long end = System.Diagnostics.Stopwatch.GetTimestamp();
-            if (start == 0)
-            {
-                Console.WriteLine($"BENCH rep={rep} ended before the {warmup}-token warm-up ({consumed} fragments); skipped");
-                continue;
-            }
-
-            int steps = Math.Max(0, consumed - warmup);
-            if (steps == 0) continue;
-            double ms = (end - start) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-            double tps = steps / (ms / 1000.0);
-            long allocPerToken = (GC.GetTotalAllocatedBytes() - allocStart) / steps;
-            int d0 = GC.CollectionCount(0) - gc0, d1 = GC.CollectionCount(1) - gc1, d2 = GC.CollectionCount(2) - gc2;
-            int[] ids = gen.CurrentGeneratedIds is { } all
-                ? all.Skip(warmup).Take(steps).ToArray()
-                : [];
-
-            results.Add((tps, ms, allocPerToken, steps, text.ToString(), ids));
-            Console.WriteLine($"BENCH rep={rep} {tps:F2} tok/s  {ms / steps:F2} ms/tok  {allocPerToken} B/tok  " +
-                              $"gc gen0={d0} gen1={d1} gen2={d2}");
         }
+
+        if (f16Kv)
+            await RunRepsAsync<F16KVCacherBuilder>();
+        else
+            await RunRepsAsync<KVCacherBuilder>();
 
         if (results.Count == 0)
         {
@@ -3547,7 +3572,8 @@ static async Task<int> RunBenchAsync(string path, string[] args)
         Console.WriteLine($"BENCH median {medTps:F2} tok/s  {medMs:F2} ms/tok  {medAlloc} B/tok  " +
                           $"reps={results.Count} warmup={warmup} measure={measure} " +
                           $"mode={(full ? "Full" : "Streaming")} resident={resident} " +
-                          $"serialmm={serialMm} nowide={noWide} q4kbyte={q4kByte} " +
+                          $"serialmm={serialMm} nowide={noWide} q4kbyte={q4kByte} headpair={headPair} " +
+                          $"f16kv={f16Kv} " +
                           $"chunks={(chunkOverride == 0 ? "auto" : chunkOverride)} cores={Environment.ProcessorCount}");
         Console.WriteLine($"OUT: {results[0].Text}");
         if (printIds)
@@ -3568,6 +3594,7 @@ static async Task<int> RunBenchAsync(string path, string[] args)
     {
         Q8_0WideWeights.Enabled = oldWide;
         Q8_0WideWeights.ParallelChunkOverride = oldChunks;
+        Q8_0WideWeights.UsePairKernelForLargeOutput = oldHeadPair;
         WideByteWeights.UseForQ4K = oldQ4KByte;
     }
 }
@@ -3739,6 +3766,10 @@ static async Task<int> RunStagesAsync(string path, string[] args)
 
     Console.WriteLine($"OK  arch={meta.GetString("general.architecture")} tokenizer={tokenizer.VocabSize} ctx={modelConfig.MaxSeqLen}");
 
+    bool headPair = args.Any(a => a.Equals("headpair", StringComparison.OrdinalIgnoreCase));
+    bool oldHeadPair = Q8_0WideWeights.UsePairKernelForLargeOutput;
+    Q8_0WideWeights.UsePairKernelForLargeOutput = headPair;
+
     try
     {
         var sharpConfig = modelConfig.ForModel();
@@ -3863,6 +3894,10 @@ static async Task<int> RunStagesAsync(string path, string[] args)
     {
         Console.WriteLine($"\nFAILED: {ex}");
         return 1;
+    }
+    finally
+    {
+        Q8_0WideWeights.UsePairKernelForLargeOutput = oldHeadPair;
     }
 }
 

@@ -45,11 +45,12 @@ public sealed record BatchedGeneratorOptions
     public int? MaxSeqLen { get; init; }
 
     /// <summary>
-    /// Prompt tokens fed per prefill forward. The generator's workspace budgets
-    /// for <c>min(MaxSeqLen, 128)</c> tokens, so the value is clamped to that
-    /// bound rather than overflowing the allocator.
+    /// Prompt tokens fed per prefill forward. 0 (the default) lets the generator
+    /// resolve an adaptive chunk from the model and workspace budget; a positive
+    /// value caps it. The resolved value is clamped to the workspace sizing bound
+    /// (128 tokens) and the cache capacity so it cannot overflow the allocator.
     /// </summary>
-    public int MaxChunkLength { get; init; } = Prefill.MaxChunkLength;
+    public int MaxChunkLength { get; init; }
 
     /// <summary>
     /// Requests allowed to wait for a free row. Beyond this

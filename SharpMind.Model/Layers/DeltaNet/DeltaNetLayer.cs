@@ -40,6 +40,11 @@ public sealed class DeltaNetLayer : IDisposable
 
     private readonly Tensor<float> _fallbackConvState;
     private readonly Tensor<float> _fallbackDeltaState;
+    private readonly float[] _convRowScratch;
+    private readonly float[] _residualScratch;
+    private FusedWidePair? _fusedQkvGate;
+    private bool _fusedQkvGateTried;
+    private readonly Lock _fusedLock = new();
     private bool _disposed;
 
     public DeltaNetLayer(ModelConfig config, QuantizationOps qOps,
@@ -79,6 +84,11 @@ public sealed class DeltaNetLayer : IDisposable
 
         _fallbackConvState = new Tensor<float>(1, config.SsmConvKernel - 1, convDim);
         _fallbackDeltaState = new Tensor<float>(1, nVHeads, config.SsmStateSize * config.SsmValueHeadDim);
+        // Forward is serialised per model (the serving lease and generators hold the
+        // transformer for a forward pass), so these per-layer scratch rows can be
+        // reused instead of allocating a 24 KB conv row and residual every token.
+        _convRowScratch = new float[convDim];
+        _residualScratch = new float[config.SsmValueHeadDim];
     }
 
     public LinearLayer Wqkv => _wqkv;
@@ -138,6 +148,7 @@ public sealed class DeltaNetLayer : IDisposable
     public void SetWeights(TransformerWeights.BlockWeights weights)
     {
         ThrowIfDisposed();
+        InvalidateFusedQkvGate();
         if (weights.Wqkv != null) _wqkv.ReplaceWeights(weights.Wqkv, null);
         _wqkv.SetRawWeight(weights.RawWqkvFull);
         _wqkv.RawReleaseCallback = weights.ReleaseRawSource;
@@ -178,10 +189,28 @@ public sealed class DeltaNetLayer : IDisposable
             seq = x.Shape[1];
         }
 
-        using var qkvProjected = _wqkv.Forward(x, workspace);
-        using var z = _wgate.Forward(x, workspace);
+        Tensor<float> qkvProjected;
+        Tensor<float> z;
+        if (!TryFusedQkvGate(x, workspace, batch, seq, out qkvProjected, out z))
+        {
+            qkvProjected = _wqkv.Forward(x, workspace);
+            Tensor<float>? zTmp = null;
+            try
+            {
+                zTmp = _wgate.Forward(x, workspace);
+            }
+            catch
+            {
+                qkvProjected.Dispose();
+                throw;
+            }
+            z = zTmp;
+        }
+        using var qkvOwner = qkvProjected;
+        using var zOwner = z;
         using var betaProjected = _wbeta.Forward(x, workspace);
         using var alphaProjected = _walpha.Forward(x, workspace);
+        var tDeltaNet = DecodeProfiler.Begin();
 
         int hidden = _config.HiddenDim;
         int keyDim = _config.SsmKeyDim;
@@ -197,16 +226,46 @@ public sealed class DeltaNetLayer : IDisposable
         float eps = _config.NormEps;
         float qScale = 1f / MathF.Sqrt(keyHeadDim);
 
-        var deltaCache = cache as DeltaNetCache;
+        KVCacheRowView? cacheView = cache as KVCacheRowView;
+        var deltaCache = cache as DeltaNetCache
+            ?? (cacheView?.Parent as DeltaNetCache);
+        if (cache is not null && deltaCache is null)
+            throw new InvalidOperationException(
+                $"DeltaNetLayer expects a DeltaNetCache, got {cache.GetType().Name}.");
+        if (deltaCache is not null)
+        {
+            if (cacheView is not null)
+            {
+                if (batch > cacheView.Count)
+                    throw new InvalidOperationException(
+                        $"DeltaNet cache view maps {cacheView.Count} row(s) but this forward sees {batch}.");
+            }
+            else if (batch > deltaCache.RowCount)
+            {
+                throw new InvalidOperationException(
+                    $"DeltaNetCache holds {deltaCache.RowCount} sequence(s) but this forward sees {batch}.");
+            }
+        }
         var convState = deltaCache?.ConvState ?? _fallbackConvState;
         var deltaState = deltaCache?.DeltaState ?? _fallbackDeltaState;
         if (convState.Shape[0] < batch || deltaState.Shape[0] < batch)
             throw new InvalidOperationException(
                 $"DeltaNetCache holds {convState.Shape[0]} sequence(s) but this forward sees {batch}.");
 
-        var output = x.Rank == 3
-            ? new Tensor<float>(batch, seq, valueDim)
-            : new Tensor<float>(seq, valueDim);
+        Tensor<float> output;
+        if (workspace != null)
+        {
+            Span<int> dims = stackalloc int[x.Rank];
+            x.Shape.CopyDims(dims);
+            dims[^1] = valueDim;
+            output = workspace.Rent<float>(dims);
+        }
+        else
+        {
+            output = x.Rank == 3
+                ? new Tensor<float>(batch, seq, valueDim)
+                : new Tensor<float>(seq, valueDim);
+        }
 
         var qkvData = qkvProjected.Data;
         var zData = z.Data;
@@ -222,13 +281,14 @@ public sealed class DeltaNetLayer : IDisposable
 
         int convStateStride = stateRows * convDim;
         int deltaLayerStride = keyHeadDim * valueHeadDim;
-        var convRow = new float[convDim];
-        var residual = new float[valueHeadDim];
+        var convRow = _convRowScratch;
+        var residual = _residualScratch;
 
         for (int b = 0; b < batch; b++)
         {
-            int convStateBase = b * convStateStride;
-            int deltaStateBase = b * nVHeads * deltaLayerStride;
+            int stateRow = cacheView is not null ? cacheView.GetParentRow(b) : b;
+            int convStateBase = stateRow * convStateStride;
+            int deltaStateBase = stateRow * nVHeads * deltaLayerStride;
 
             for (int t = 0; t < seq; t++)
             {
@@ -341,7 +401,15 @@ public sealed class DeltaNetLayer : IDisposable
             }
         }
 
-        deltaCache?.Advance(seq);
+        if (deltaCache is not null)
+        {
+            for (int b = 0; b < batch; b++)
+            {
+                int stateRow = cacheView is not null ? cacheView.GetParentRow(b) : b;
+                deltaCache.AdvanceRow(stateRow, seq);
+            }
+        }
+        DecodeProfiler.Mark(DecodeStage.DeltaNet, tDeltaNet);
         try
         {
             return _wout.Forward(output, workspace);
@@ -389,15 +457,93 @@ public sealed class DeltaNetLayer : IDisposable
         _wout.EnableQuantAwareTraining(target);
     }
 
+    private FusedWidePair? GetFusedQkvGate()
+    {
+        var fused = Volatile.Read(ref _fusedQkvGate);
+        if (fused is not null) return fused;
+        lock (_fusedLock)
+        {
+            if (_fusedQkvGateTried) return _fusedQkvGate;
+            _fusedQkvGateTried = true;
+            if (_wqkv is InferenceLinearLayer qkv && _wgate is InferenceLinearLayer gate &&
+                qkv.InFeatures == gate.InFeatures &&
+                qkv.TryPrepareWideFusion(out WideQkvPart qp) &&
+                gate.TryPrepareWideFusion(out WideQkvPart gp))
+            {
+                _fusedQkvGate = FusedWidePair.TryCreate(qp, gp);
+            }
+            return _fusedQkvGate;
+        }
+    }
+
+    private void InvalidateFusedQkvGate()
+    {
+        lock (_fusedLock)
+        {
+            _fusedQkvGate = null;
+            _fusedQkvGateTried = false;
+        }
+    }
+
+    private unsafe bool TryFusedQkvGate(Tensor<float> x, IWorkspace? workspace, int batch, int seq,
+        out Tensor<float> qkvOut, out Tensor<float> zOut)
+    {
+        qkvOut = null!;
+        zOut = null!;
+        var fused = GetFusedQkvGate();
+        if (fused is null || x.Shape[^1] != fused.InFeatures ||
+            _wqkv is not InferenceLinearLayer wqkv || _wgate is not InferenceLinearLayer wgate)
+            return false;
+
+        int m = batch * seq;
+        Tensor<float>? qkv = null, z = null;
+        try
+        {
+            qkv = RentProjection(workspace, x, batch, seq, wqkv.OutFeatures);
+            z = RentProjection(workspace, x, batch, seq, wgate.OutFeatures);
+            var tMatmul = DecodeProfiler.Begin();
+            var tKernel = DecodeProfiler.Begin();
+            fused.MatMul(x.DataPtr, qkv.DataPtr, z.DataPtr, m);
+            DecodeProfiler.Mark(DecodeStage.Kernel, tKernel);
+            wqkv.AddBiasIfPresent(qkv, m);
+            wgate.AddBiasIfPresent(z, m);
+            DecodeProfiler.Mark(DecodeStage.Matmul, tMatmul);
+        }
+        catch
+        {
+            qkv?.Dispose();
+            z?.Dispose();
+            throw;
+        }
+
+        qkvOut = qkv;
+        zOut = z;
+        return true;
+    }
+
+    private static Tensor<float> RentProjection(IWorkspace? workspace, Tensor<float> x, int batch, int seq, int dim)
+    {
+        if (workspace is not null)
+        {
+            Span<int> dims = stackalloc int[x.Rank];
+            x.Shape.CopyDims(dims);
+            dims[^1] = dim;
+            return workspace.Rent<float>(dims);
+        }
+        return x.Rank == 3 ? new Tensor<float>(batch, seq, dim) : new Tensor<float>(seq, dim);
+    }
+
     internal void PrebuildWide()
     {
         _wqkv.PrebuildWide();
         _wgate.PrebuildWide();
         _wout.PrebuildWide();
+        _ = GetFusedQkvGate();
     }
 
     public void FreeFloatWeights()
     {
+        InvalidateFusedQkvGate();
         _wqkv.FreeFloatWeight();
         _wgate.FreeFloatWeight();
         _walpha.FreeFloatWeight();
@@ -407,6 +553,7 @@ public sealed class DeltaNetLayer : IDisposable
 
     internal void SuppressWide()
     {
+        InvalidateFusedQkvGate();
         if (_wqkv is InferenceLinearLayer qkv) qkv.SuppressWide();
         if (_wgate is InferenceLinearLayer gate) gate.SuppressWide();
         if (_walpha is InferenceLinearLayer alpha) alpha.SuppressWide();
@@ -417,6 +564,7 @@ public sealed class DeltaNetLayer : IDisposable
     public void Dispose()
     {
         if (_disposed) return;
+        InvalidateFusedQkvGate();
         _disposed = true;
         _wqkv.Dispose();
         _wgate.Dispose();

@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
+using SharpMind.Core.Threading;
 
 namespace SharpMind.Core.Quantization;
 
@@ -59,6 +60,11 @@ public sealed unsafe class Q4KWideWeights : IDisposable
     public byte[]? Source { get; }
     public int InFeatures { get; }
     public int OutFeatures { get; }
+
+    internal int GroupCount => _groups;
+
+    internal void RunGroupsRange(int from, int to, float* output, sbyte* aq, float* ad, int* aqSum, int m)
+        => RunGroups(from, to, output, aq, ad, aqSum, m);
 
     public static bool IsSupported(int inFeatures, int outFeatures) =>
         Avx2.IsSupported && Fma.IsSupported && Ssse3.IsSupported &&
@@ -239,7 +245,7 @@ public sealed unsafe class Q4KWideWeights : IDisposable
         if (m >= 16)
         {
             long pin = (long)input, pq = (long)aq, pd = (long)ad, ps = (long)aqSum;
-            Parallel.For(0, m, p =>
+            ParallelWork.For(0, m, p =>
                 QuantizeRow((float*)pin + (long)p * k, k, (sbyte*)pq + (long)p * k,
                     (float*)pd + (long)p * blocksPerRow, (int*)ps + (long)p * blocksPerRow));
         }
@@ -254,7 +260,7 @@ public sealed unsafe class Q4KWideWeights : IDisposable
             ? Math.Min(_groups, ParallelChunkOverride)
             : (long)m * n * k < MinParallelWork
                 ? 1
-                : Math.Min(_groups, Environment.ProcessorCount * 2);
+                : Math.Min(_groups, ParallelWork.MaxThreads * 2);
 
         if (chunks <= 1)
         {
@@ -265,7 +271,7 @@ public sealed unsafe class Q4KWideWeights : IDisposable
             int perChunk = (_groups + chunks - 1) / chunks;
             chunks = (_groups + perChunk - 1) / perChunk;
             long po = (long)output, pq = (long)aq, pd = (long)ad, ps = (long)aqSum;
-            Parallel.For(0, chunks, c =>
+            ParallelWork.For(0, chunks, c =>
                 RunGroups(c * perChunk, Math.Min(_groups, (c + 1) * perChunk),
                     (float*)po, (sbyte*)pq, (float*)pd, (int*)ps, m));
         }
@@ -362,7 +368,7 @@ public sealed unsafe class Q4KWideWeights : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void QuantizeRow(float* x, int inFeatures, sbyte* q, float* d, int* sums)
+    internal static void QuantizeRow(float* x, int inFeatures, sbyte* q, float* d, int* sums)
     {
         var absMask = Vector256.Create(0x7FFFFFFF).AsSingle();
         int blocks = inFeatures / QBlock;

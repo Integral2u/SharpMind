@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
+using SharpMind.Core.Threading;
 
 namespace SharpMind.Core.Quantization;
 
@@ -61,6 +62,13 @@ public sealed unsafe class Q8_0WideWeights : IDisposable
     /// <summary>Diagnostic A/B knob for the two-group microkernel; production keeps it on.</summary>
     public static bool UsePairKernel { get; set; } = true;
 
+    /// <summary>
+    /// Diagnostic A/B knob: allow the two-group microkernel for large-output matrices
+    /// (vocabulary heads, where <see cref="LargeOutputThreshold"/> normally forces the
+    /// single-group kernel). Production keeps this off.
+    /// </summary>
+    public static bool UsePairKernelForLargeOutput { get; set; }
+
     private readonly byte[] _data;
     private readonly byte* _p;
     private readonly int _blocks;
@@ -72,6 +80,21 @@ public sealed unsafe class Q8_0WideWeights : IDisposable
     public byte[]? Source { get; }
     public int InFeatures { get; }
     public int OutFeatures { get; }
+
+    internal int PairCount => (_groups + 1) / 2;
+
+    /// <summary>
+    /// Runs a pair range against an already-quantized activation row. Used by the fused
+    /// Q/K/V path so one activation quantize and one parallel dispatch serve all three
+    /// projections instead of three.
+    /// </summary>
+    internal void RunPairsRange(int fromPair, int toPair, float* output, sbyte* aq, float* ad, int m)
+    {
+        if (fromPair >= toPair) return;
+        bool usePair = UsePairKernel &&
+            (OutFeatures < LargeOutputThreshold || UsePairKernelForLargeOutput);
+        RunPairs(fromPair, toPair, output, aq, ad, m, usePair);
+    }
 
     public static bool IsSupported(int inFeatures, int outFeatures) =>
         Avx2.IsSupported && Fma.IsSupported &&
@@ -219,7 +242,7 @@ public sealed unsafe class Q8_0WideWeights : IDisposable
         if (m >= 16)
         {
             long pin = (long)input, pq = (long)aq, pd = (long)ad;
-            Parallel.For(0, m, p =>
+            ParallelWork.For(0, m, p =>
                 QuantizeRow((float*)pin + (long)p * k, blocks, (sbyte*)pq + (long)p * k, (float*)pd + (long)p * blocks));
         }
         else
@@ -230,12 +253,12 @@ public sealed unsafe class Q8_0WideWeights : IDisposable
 
         int pairs = (_groups + 1) / 2;
         bool largeOutput = n >= LargeOutputThreshold;
-        bool usePair = UsePairKernel && !largeOutput;
+        bool usePair = UsePairKernel && (!largeOutput || UsePairKernelForLargeOutput);
         int chunks = ParallelChunkOverride > 0
             ? Math.Min(pairs, ParallelChunkOverride)
             : (long)m * n * k < MinParallelWork
                 ? 1
-                : Math.Min(pairs, Environment.ProcessorCount * 2);
+                : Math.Min(pairs, ParallelWork.MaxThreads * 2);
         int perChunk = (pairs + chunks - 1) / chunks;
         chunks = (pairs + perChunk - 1) / perChunk;
         if (chunks <= 1)
@@ -245,7 +268,7 @@ public sealed unsafe class Q8_0WideWeights : IDisposable
         else
         {
             long po = (long)output, pq = (long)aq, pd = (long)ad;
-            Parallel.For(0, chunks, c =>
+            ParallelWork.For(0, chunks, c =>
                 RunPairs(c * perChunk, Math.Min(pairs, (c + 1) * perChunk), (float*)po, (sbyte*)pq, (float*)pd, m, usePair));
         }
 

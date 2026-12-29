@@ -118,9 +118,21 @@ public sealed class BatchedSequence : IAsyncDisposable
     internal bool MtpReady;
     internal int MtpDrafted;
     internal int MtpAccepted;
+    internal int LookupDrafted;
+    internal int LookupAccepted;
+    internal int LookupForwards;
+
+    internal PromptLookupDrafter? LookupDrafter;
+    internal List<int>? LookupContext;
+    internal int[]? LookupDraft;
+    internal int LookupDraftCount;
+    internal int LookupTrunkLen;
 
     /// <summary>MTP drafts proposed/accepted for this sequence (zero when it was off).</summary>
     public (int Drafted, int Accepted) MtpStats => (MtpDrafted, MtpAccepted);
+
+    /// <summary>Prompt-lookup stats for this sequence (zero when it was off).</summary>
+    public PromptLookupStats PromptLookupStats => new(LookupForwards, LookupDrafted, LookupAccepted);
 
     /// <summary>Cancels when the caller cancels the enqueue token or disposes this handle.</summary>
     internal CancellationToken AbandonToken { get; }

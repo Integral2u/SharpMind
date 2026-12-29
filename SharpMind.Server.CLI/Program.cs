@@ -130,7 +130,7 @@ for (int i = 0; i < cliArgs.Length; i++)
             if (!TryParseKvCache(kvCacheArg, out var kvCache))
             {
                 Console.Error.WriteLine(
-                    $"[SharpMind] Unknown KV cache '{kvCacheArg}'. Use standard, paged, quantized-q8_0 or int8.");
+                    $"[SharpMind] Unknown KV cache '{kvCacheArg}'. Use standard, f16, paged, quantized-q8_0 or int8.");
                 return;
             }
             options.KvCache = kvCache;
@@ -147,6 +147,13 @@ for (int i = 0; i < cliArgs.Length; i++)
                 options.MtpDraft = true;
                 options.MtpDraftTokens = Math.Clamp(mtpTokens, 1, GenerationConfig.MaxMtpDraftTokens);
             }
+            break;
+        case "--prompt-lookup":
+            options.PromptLookupDraft = 6;
+            break;
+        case "--prompt-lookup-draft" when i + 1 < cliArgs.Length:
+            if (int.TryParse(cliArgs[++i], out var lookupDraft) && lookupDraft > 0)
+                options.PromptLookupDraft = Math.Clamp(lookupDraft, 1, GenerationConfig.MaxPromptLookupDraft);
             break;
         case "--help" or "-h":
             if (!serviceMode) PrintUsage();
@@ -856,6 +863,9 @@ static bool TryParseKvCache(string value, out HostedKvCache cache)
         case "standard":
             cache = HostedKvCache.Standard;
             return true;
+        case "f16":
+            cache = HostedKvCache.F16;
+            return true;
         case "paged":
             cache = HostedKvCache.Paged;
             return true;
@@ -928,8 +938,9 @@ static void PrintUsage()
                             concurrency, but keeps incremental per-turn KV reuse
                             and the cross-request prefix cache.
       --kv-cache <kind>     KV cache for non-batched chat sessions:
-                            standard (default), paged, quantized-q8_0, int8.
-                            Quantized and Int8 change outputs and need a
+                            standard (default), f16, paged, quantized-q8_0, int8.
+                            F16 halves KV memory with near-lossless precision;
+                            quantized and Int8 change outputs and need a
                             quality check. Ignored while chat batching is on.
       --generator <kind>    Only "standard" is supported on the hosted server.
                             Medusa stays local-only; speculative decoding needs
@@ -941,6 +952,10 @@ static void PrintUsage()
                             completion requests. No effect without an MTP head.
       --mtp-tokens <n>      MTP draft chain length, 1-8 (implies --mtp).
                             Default 4.
+      --prompt-lookup       Prompt-lookup drafting for chat and completion
+                            requests (default draft length 6). Output unchanged.
+      --prompt-lookup-draft <n>
+                            Prompt-lookup draft length, 1-16 (implies enabled).
       -h, --help            Show this help message
     """);
 }

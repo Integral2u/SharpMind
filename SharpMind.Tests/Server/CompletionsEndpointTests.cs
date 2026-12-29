@@ -167,6 +167,31 @@ public sealed class CompletionsEndpointTests : IAsyncLifetime
             Assert.Equal(400, (int)echo.StatusCode);
     }
 
+    [Fact]
+    public async Task Completion_PromptLookupExtension_IsAcceptedAndKeepsOutput()
+    {
+        async Task<string> Text(object body)
+        {
+            using var resp = await _http!.PostAsJsonAsync("/v1/completions", body);
+            string raw = await resp.Content.ReadAsStringAsync();
+            Assert.True(resp.IsSuccessStatusCode, raw);
+            using var doc = JsonDocument.Parse(raw);
+            return doc.RootElement.GetProperty("choices")[0].GetProperty("text").GetString()!;
+        }
+
+        string off = await Text(Body("king", maxTokens: 4));
+        string on = await Text(new
+        {
+            model = "tiny.smm",
+            prompt = "king",
+            max_tokens = 4,
+            temperature = 0,
+            prompt_lookup = true,
+            prompt_lookup_draft = 4,
+        });
+        Assert.Equal(off, on);
+    }
+
     /// <summary>
     /// The point of the endpoint: requests share one batcher for the model. The
     /// generator instance must be stable across calls and must have actually run

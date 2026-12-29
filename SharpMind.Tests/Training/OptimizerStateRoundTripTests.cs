@@ -41,6 +41,28 @@ public sealed class OptimizerStateRoundTripTests
     }
 
     [Fact]
+    public void AdamW_TruncatedState_ThrowsInsteadOfLoadingPartially()
+    {
+        using var p1 = new Parameter("w1", Tensor<float>.From([1f, -2f, 3f], 3));
+        var source = new AdamW([p1], lr: 0.0123f, weightDecay: 0.01f);
+        source.Update();
+
+        using var ms = new MemoryStream();
+        using (var writer = new BinaryWriter(ms, System.Text.Encoding.UTF8, leaveOpen: true))
+            source.SaveState(writer);
+        byte[] full = ms.ToArray();
+
+        using var truncated = new MemoryStream(full, 0, full.Length / 2);
+        using var r1 = new Parameter("w1", Tensor<float>.Zeros(3));
+        var restored = new AdamW([r1], lr: 0.0f, weightDecay: 0.1f);
+        using var reader = new BinaryReader(truncated, System.Text.Encoding.UTF8, leaveOpen: true);
+
+        InvalidDataException ex = Assert.Throws<InvalidDataException>(
+            () => restored.LoadState(reader, step: 1));
+        Assert.Contains("Unexpected end of checkpoint", ex.Message);
+    }
+
+    [Fact]
     public void SGD_RoundTrips_LrAndVelocity()
     {
         using var p1 = new Parameter("w1", Tensor<float>.From([1f, -1f], 2));

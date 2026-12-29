@@ -1,5 +1,6 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using SharpMind.Core.Threading;
 
 namespace SharpMind.Core.Quantization;
 
@@ -31,7 +32,7 @@ public static partial class QuantizationKernels
         }
         else
         {
-            Parallel.For(0, M, row =>
+            ParallelWork.For(0, M, row =>
             {
                 float* pInRow = input + (long)row * K;
                 float* pOutRow = output + (long)row * N;
@@ -75,7 +76,7 @@ public static partial class QuantizationKernels
         int K, int N)
     {
         int numChunks = (long)N * K >= MinWorkForDecodeParallel
-            ? Math.Min(Environment.ProcessorCount, N / MinColsPerChunk)
+            ? Math.Min(ParallelWork.MaxThreads, N / MinColsPerChunk)
             : 1;
 
         if (numChunks <= 1)
@@ -93,7 +94,7 @@ public static partial class QuantizationKernels
         long weightsAddr = (long)rawWeights;
         long outputAddr = (long)output;
 
-        Parallel.For(0, numChunks, chunkIdx =>
+        ParallelWork.For(0, numChunks, chunkIdx =>
         {
             float* pInput = (float*)inputAddr;
             byte* pWeights = (byte*)weightsAddr;

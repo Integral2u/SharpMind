@@ -64,6 +64,8 @@ public enum CacheStrategy
 {
     /// <summary>Flat pre-allocated buffer. Simplest, most memory-hungry per sequence.</summary>
     Standard,
+    /// <summary>Half-precision KV storage. Half the memory and bandwidth, near-lossless.</summary>
+    F16,
     /// <summary>Block/page-based allocation. Better for many concurrent or growing sequences.</summary>
     Paged,
     /// <summary>Cache entries stored quantized. Less memory, small accuracy cost.</summary>

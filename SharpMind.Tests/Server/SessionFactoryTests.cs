@@ -1,5 +1,6 @@
 using System.Text.Json;
 using SharpMind.Core;
+using SharpMind.Inference;
 using SharpMind.Model;
 using SharpMind.Model.Config;
 using SharpMind.Model.Format;
@@ -232,6 +233,46 @@ public class SessionFactoryTests
         var (session, _, _) = await factory.CreateSessionAsync(loaded, Request(null, "hello"));
 
         Assert.Null(session.Grammar);
+    }
+
+    [Fact]
+    public void ResolvePromptLookupDraft_ServerDefaultAndRequestOverrides()
+    {
+        var defaults = new SharpMindServerOptions();
+        Assert.Equal(0, defaults.ResolvePromptLookupDraft(null, null));
+        Assert.Equal(6, defaults.ResolvePromptLookupDraft(true, null));
+        Assert.Equal(0, defaults.ResolvePromptLookupDraft(false, 4));
+        Assert.Equal(4, defaults.ResolvePromptLookupDraft(null, 4));
+        Assert.Equal(GenerationConfig.MaxPromptLookupDraft, defaults.ResolvePromptLookupDraft(null, 99));
+        Assert.Equal(0, defaults.ResolvePromptLookupDraft(null, 0));
+
+        var configured = new SharpMindServerOptions { PromptLookupDraft = 8 };
+        Assert.Equal(8, configured.ResolvePromptLookupDraft(null, null));
+        Assert.Equal(8, configured.ResolvePromptLookupDraft(true, null));
+        Assert.Equal(3, configured.ResolvePromptLookupDraft(null, 3));
+        Assert.Equal(0, configured.ResolvePromptLookupDraft(false, null));
+    }
+
+    [Fact]
+    public async Task CreateSession_PropagatesPromptLookupFromServerAndRequest()
+    {
+        using var loaded = MakeLoadedModel();
+        var factory = new SessionFactory(
+            new SharpMindServerOptions { PromptLookupDraft = 8 }, new PrefixCache(0));
+
+        var (inherited, _, _) = await factory.CreateSessionAsync(loaded, Request(16, "hello"));
+        Assert.Equal(8, inherited.PromptLookupDraft);
+
+        var disabledRequest = Request(16, "hello");
+        disabledRequest.PromptLookup = false;
+        var (disabled, _, _) = await factory.CreateSessionAsync(loaded, disabledRequest);
+        Assert.Equal(0, disabled.PromptLookupDraft);
+
+        var overrideRequest = Request(16, "hello");
+        overrideRequest.PromptLookup = true;
+        overrideRequest.PromptLookupDraft = 3;
+        var (overridden, _, _) = await factory.CreateSessionAsync(loaded, overrideRequest);
+        Assert.Equal(3, overridden.PromptLookupDraft);
     }
 
     /// <summary>

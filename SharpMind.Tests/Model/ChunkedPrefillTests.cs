@@ -219,6 +219,62 @@ public sealed class ChunkedPrefillTests
     }
 
     [Fact]
+    public void ResolveChunkLength_AdaptsToWorkspaceAndRespectsCaps()
+    {
+        using var model = BuildModel();
+        using var smallWorkspace = new Workspace(100 * 1024 * 1024);
+        var caches = BuildCaches();
+
+        Assert.Equal(Prefill.MaxAutoChunkLength,
+            Prefill.ResolveChunkLength(model, smallWorkspace, caches));
+
+        long perToken = Workspace.EstimatePrefillTokenBytes(Cfg.HiddenDim, Cfg.FfnDim, Cfg.NumLayers);
+        using var adaptiveWorkspace = new Workspace(perToken * 160);
+        int adaptive = Prefill.ResolveChunkLength(model, adaptiveWorkspace, caches);
+        Assert.InRange(adaptive, 65, Prefill.MaxAutoChunkLength);
+
+        using var tightWorkspace = new Workspace(perToken * 80);
+        int tight = Prefill.ResolveChunkLength(model, tightWorkspace, caches);
+        Assert.InRange(tight, 1, Prefill.MaxChunkLength);
+
+        Assert.Equal(32, Prefill.ResolveChunkLength(model, smallWorkspace, caches, requestedChunkLength: 32));
+
+        foreach (var c in caches) c.Dispose();
+    }
+
+    [Fact]
+    public void ForwardLastLogitsChunked_UsesAdaptiveChunkAndHonoursExplicitCap()
+    {
+        int[] promptIds = BuildPrompt(200);
+        using var model = BuildModel();
+        var caches = BuildCaches();
+        using var workspace = new Workspace(100 * 1024 * 1024);
+
+        var adaptiveChunks = new List<int>();
+        using (var _ = Prefill.ForwardLastLogitsChunked(
+            model, caches, promptIds, workspace,
+            chunkCompleted: (_, len, _) => adaptiveChunks.Add(len)))
+        {
+            Assert.Equal([Prefill.MaxAutoChunkLength, 200 - Prefill.MaxAutoChunkLength], adaptiveChunks);
+        }
+        Assert.Equal(promptIds.Length, caches[0].Length);
+
+        foreach (var c in caches) c.Reset();
+        var cappedChunks = new List<int>();
+        using (var _ = Prefill.ForwardLastLogitsChunked(
+            model, caches, promptIds, workspace,
+            chunkCompleted: (_, len, _) => cappedChunks.Add(len),
+            maxChunkLength: 50))
+        {
+            Assert.Equal(4, cappedChunks.Count);
+            Assert.All(cappedChunks, len => Assert.InRange(len, 1, 50));
+        }
+        Assert.Equal(promptIds.Length, caches[0].Length);
+
+        foreach (var c in caches) c.Dispose();
+    }
+
+    [Fact]
     public void ForwardLastLogits_HybridSlidingWindow_DecodesPastWindowWithoutRoPeOverflow()
     {
         // Regression: a gemma-3-style config (windowed + full-attention layers)
